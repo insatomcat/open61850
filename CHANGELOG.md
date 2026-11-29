@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.31 (2026-11-29)
 
 - The server's BRCB buffers are bounded in the memory they take: an
   entry is buffered as one bytes object, counted as the allocator rounds
