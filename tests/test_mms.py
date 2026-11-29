@@ -518,6 +518,20 @@ def test_find_free_reclaims_our_own_reservation(
     assert rcb.find_free(client, candidates, reclaim_own=False) is None
 
 
+def test_find_free_takes_our_own_reservation_before_a_free_block(
+    serve: Callable[..., tuple[MmsClient, FakeServer]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ours = bytes([192, 0, 2, 71])
+    values = {**_brcb_values(1, enabled=False), **_brcb_values(2, enabled=False, resv_tms=5),
+              f"{BRCB}2$Owner": OctetStringData(ours)}
+    client, _ = serve(FakeModel(values))
+    monkeypatch.setattr(MmsClient, "local_address", property(lambda _self: "192.0.2.71"))
+    candidates = [ObjectName(f"{BRCB}{i}", "LD0") for i in (1, 2)]
+    # A client back within ResvTms takes its own block again, with what was buffered for it.
+    assert [s.rcb for s in rcb.usable(client, candidates)] == [candidates[1], candidates[0]]
+    assert [s.rcb for s in rcb.usable(client, candidates, reclaim_own=False)] == [candidates[0]]
+
+
 def test_edition_1_brcb_without_resv_tms(serve: Callable[..., tuple[MmsClient, FakeServer]]) -> None:
     values = {k: v for k, v in _brcb_values(1, enabled=False).items() if not k.endswith("$ResvTms")}
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `rcb.usable` and `rcb.find_free` put the blocks this client's address
+  reserved without enabling before the free ones: a client back within
+  ResvTms takes its own block again, with what the server buffered for
+  it. It took a free instance first, so each quick reconnection moved it
+  to another block and left one more buffering for nobody.
+
 ## 0.9.30 (2026-11-27)
 
 - `ethertype_filter`, `PacketCapture` and `set_ethertypes` take the

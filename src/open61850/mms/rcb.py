@@ -183,14 +183,17 @@ def read_status(client: MmsClient, rcb: ObjectName) -> RcbStatus:
 def usable(client: MmsClient, candidates: list[ObjectName], *, reclaim_own: bool = True) -> list[RcbStatus]:
     """The blocks among ``candidates`` worth trying, best first.
 
-    Free blocks come first; with ``reclaim_own``, blocks this client's
-    address reserved earlier but did not enable follow. The server may still
-    refuse one of those (the reservation belongs to another association):
-    try the next.
+    With ``reclaim_own``, blocks this client's address reserved earlier but
+    did not enable come first, then free blocks: a client that reconnects
+    within ResvTms takes its own block back, with what the server buffered
+    for it. Free blocks first moved the client to another instance at each
+    reconnection, and left one more BRCB buffering for nobody. The server
+    may still refuse one of its own (the reservation belongs to another
+    association from the same address): try the next.
     """
     address = client.local_address if reclaim_own else None
     statuses = [read_status(client, rcb) for rcb in candidates]
-    return [s for s in statuses if s.free] + [s for s in statuses if not s.free and s.available_to(address)]
+    return [s for s in statuses if not s.free and s.available_to(address)] + [s for s in statuses if s.free]
 
 
 def find_free(client: MmsClient, candidates: list[ObjectName], *, reclaim_own: bool = True) -> Optional[RcbStatus]:
