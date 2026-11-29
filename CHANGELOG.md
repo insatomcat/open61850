@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- 0.9.31 was tagged but never published: the release workflow's tests
+  failed on Python 3.13 (and 3.10), in the test that compares what the
+  BRCB buffer counts with what tracemalloc sees. Those versions kept 200
+  blocks of freed objects that a full collection gives back; the test
+  now collects before its snapshot. 0.9.32 carries 0.9.31's changes.
+
 ## 0.9.31 (2026-11-29)
 
 - The server's BRCB buffers are bounded in the memory they take: an

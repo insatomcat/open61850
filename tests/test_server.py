@@ -327,6 +327,9 @@ def test_the_buffer_counts_the_memory_it_takes(server: MmsServer, model: IedMode
         try:
             for _ in range(200):  # general interrogations: every member
                 client.write(f"{PROT}/LLN0$BR$brcbTrip01$GI", BoolData(True))
+            # A full collection gives back what the interpreter kept of freed objects: Python 3.10 and 3.13 kept 200
+            # blocks of 80 bytes made with the entries (no live object held them), 3.14 none.
+            gc.collect()
             snapshot = tracemalloc.take_snapshot()
         finally:
             tracemalloc.stop()
