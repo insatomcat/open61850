@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.32 (2026-11-29)
 
 - 0.9.31 was tagged but never published: the release workflow's tests
   failed on Python 3.13 (and 3.10), in the test that compares what the
