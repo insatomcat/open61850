@@ -272,8 +272,10 @@ class ServerConnection:
 class MmsServer:
     """Serves ``model`` on ``host``:``port`` (port 0 picks a free one; see :attr:`port`).
 
-    ``report_buffer_bytes`` bounds each BRCB's buffer, in encoded values and
-    reasons (:mod:`.reporting`). ``send_timeout``, ``send_queue_bytes`` and
+    ``report_buffer_bytes`` bounds the memory of each BRCB's buffer
+    (:mod:`.reporting`); ``report_memory``, when given, bounds that of all
+    of them together, each BRCB taking an equal share, so that the bound
+    stays the same whatever the number of blocks. ``send_timeout``, ``send_queue_bytes`` and
     ``keepalive`` (seconds, None for the system's TCP defaults) drop clients
     that stop reading or vanish (module notes). ``association_timeout``
     (seconds, None for none) drops a connection that has not completed COTP
@@ -283,12 +285,14 @@ class MmsServer:
     def __init__(self, model: IedModel, host: str = "0.0.0.0", port: int = 102, *, vendor: str = "open61850",
                  model_name: str = "open61850", revision: str = __version__, max_pdu_size: int = 65000,
                  max_outstanding: int = 5, nesting_level: int = 10, reports: bool = True, controls: bool = True,
-                 setting_groups: bool = True, report_buffer_bytes: int = BUFFER_BYTES, send_timeout: float = 10.0,
+                 setting_groups: bool = True, report_buffer_bytes: int = BUFFER_BYTES,
+                 report_memory: Optional[int] = None, send_timeout: float = 10.0,
                  send_queue_bytes: int = 16 << 20, keepalive: Optional[float] = 20.0,
                  association_timeout: Optional[float] = 10.0) -> None:
         self.model = model
         self.association_timeout = association_timeout
         self.report_buffer_bytes = report_buffer_bytes
+        self.report_memory = report_memory
         self.send_timeout, self.send_queue_bytes, self.keepalive = send_timeout, send_queue_bytes, keepalive
         self.host = host
         self.port = port

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- The server's BRCB buffers are bounded in the memory they take: an
+  entry is buffered as one bytes object, counted as the allocator rounds
+  it, where `report_buffer_bytes` counted the encoded values and reasons
+  alone. An entry of a protection relay's data sets (6 to 35 members)
+  took 706 bytes for 356 counted; it now takes 438 and counts 446. A
+  server whose clients enabled one block after another (a SCADA that
+  reconnects took the next instance each time) could go past its
+  container's memory limit. `MmsServer(report_memory=...)` bounds all
+  the BRCB buffers together, each an equal share, so that the bound
+  stays the same whatever the number of blocks;
+  `ReportEngine.buffer_budget` says what they may take.
 - `rcb.usable` and `rcb.find_free` put the blocks this client's address
   reserved without enabling before the free ones: a client back within
   ResvTms takes its own block again, with what the server buffered for

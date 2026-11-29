@@ -23,11 +23,19 @@ report control blocks work:
   report after the full buffer dropped an entry no client had been sent;
 - the buffer is bounded twice, the oldest entries dropped first: at most
   :data:`BUFFER_ENTRIES` entries, and at most the server's
-  ``report_buffer_bytes`` of encoded values and reasons (:data:`BUFFER_BYTES`
-  unless it says), the newest entry always kept. An entry is encoded once,
-  when it is made: a few objects whatever the data set's size, so that a
-  server with many blocks does not hand the garbage collector millions of
-  values to walk;
+  ``report_buffer_bytes`` of memory (:data:`BUFFER_BYTES` unless it says),
+  or its share of the server's ``report_memory``, which all BRCBs share
+  equally; the newest entry is always kept. An entry is encoded once, when
+  it is made, and buffered as one bytes object (its EntryID, time, members,
+  values and reasons), counted as the allocator rounds it: the bound is
+  the memory the buffer takes, and the garbage collector has nothing to
+  walk in it whatever the number of blocks. The memory of all the buffers
+  is thus bounded from the start (:attr:`ReportEngine.buffer_budget`),
+  whatever the clients do. On a protection relay's data sets (6 to 35
+  members) an entry takes 438 bytes and counts 446; an entry of five
+  objects took 706 and counted the 356 of its values and reasons, so
+  that a server whose clients enabled one block after another could go
+  past the memory it was given;
 - when a client goes, its blocks are disabled; a BRCB stays reserved for
   ResvTms seconds, then ResvTms goes back to 0 and the block is free.
 
@@ -44,6 +52,8 @@ import functools
 import heapq
 import ipaddress
 import itertools
+import struct
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -79,7 +89,8 @@ from .model import (
 __all__ = ["ReportEngine", "ReportControl", "BUFFER_ENTRIES", "BUFFER_BYTES"]
 
 BUFFER_ENTRIES = 1000  # entries a BRCB keeps
-BUFFER_BYTES = 256 * 1024  # encoded values and reasons a BRCB keeps, unless the server says
+BUFFER_BYTES = 256 * 1024  # the memory a BRCB's buffer takes, unless the server says
+_HEADER = struct.Struct(">Q6sHI")  # a buffered entry: EntryID, TimeOfEntry, members included, length of their values
 _CONFIG = {"RptID", "DatSet", "ConfRev", "OptFlds", "BufTm", "TrgOps", "IntgPd"}
 
 
@@ -96,14 +107,32 @@ class _Entry:
     """An entry as it will be sent: its members' values and reasons encoded once, in the members' order."""
 
     entry_id: int
-    time: datetime
+    time: bytes  # TimeOfEntry, a BinaryTime
     indexes: tuple[int, ...]  # the members included
     values: bytes  # their access results
     reasons: bytes  # their reason codes
 
-    @property
-    def size(self) -> int:
-        return len(self.values) + len(self.reasons)
+    def pack(self) -> bytes:
+        """The entry as the buffer keeps it: one object."""
+        count = len(self.indexes)
+        return (_HEADER.pack(self.entry_id, self.time, count, len(self.values))
+                + struct.pack(f">{count}H", *self.indexes) + self.values + self.reasons)
+
+    @classmethod
+    def unpack(cls, packed: bytes) -> _Entry:
+        entry_id, time_, count, length = _HEADER.unpack_from(packed)
+        start = _HEADER.size + 2 * count
+        indexes = struct.unpack_from(f">{count}H", packed, _HEADER.size)
+        return cls(entry_id, time_, indexes, packed[start:start + length], packed[start + length:])
+
+
+def _entry_id(packed: bytes) -> int:
+    return int.from_bytes(packed[:8], "big")
+
+
+def _memory(packed: bytes) -> int:
+    """The memory a buffered entry takes: the object, in the allocator's 16-byte steps, and its place in the deque."""
+    return ((sys.getsizeof(packed) + 15) & ~15) + 8
 
 
 class ReportControl:
@@ -118,8 +147,8 @@ class ReportControl:
         self.owner_address: Optional[str] = None
         self.reserved_until: Optional[float] = None  # a BRCB kept after its client left
         self.pending: Optional[_Gathered] = None  # gathered for BufTm
-        self.buffer: collections.deque[_Entry] = collections.deque()
-        self.buffer_bytes = 0  # the size of the buffer's entries
+        self.buffer: collections.deque[bytes] = collections.deque()  # packed entries (_Entry.pack)
+        self.buffer_bytes = 0  # the memory the buffer's entries take
         self.max_entries, self.max_bytes = BUFFER_ENTRIES, engine.buffer_bytes
         self.overflowed = False  # the buffer dropped an entry no client had been sent
         self.sent = 0  # EntryID of the last entry sent to a client
@@ -168,12 +197,13 @@ class ReportControl:
 
     def keep(self, entry: _Entry) -> None:
         """``entry`` buffered, the oldest dropped beyond the bounds; one never sent sets BufOvfl."""
-        self.buffer.append(entry)
-        self.buffer_bytes += entry.size
+        packed = entry.pack()
+        self.buffer.append(packed)
+        self.buffer_bytes += _memory(packed)
         while len(self.buffer) > 1 and (len(self.buffer) > self.max_entries or self.buffer_bytes > self.max_bytes):
             dropped = self.buffer.popleft()
-            self.buffer_bytes -= dropped.size
-            if dropped.entry_id > self.sent:
+            self.buffer_bytes -= _memory(dropped)
+            if _entry_id(dropped) > self.sent:
                 self.overflowed = True
 
     def purge(self) -> None:
@@ -236,6 +266,11 @@ class ReportEngine:
                     fc_node = ln.child(fc)
                     for block in (fc_node.children.values() if fc_node is not None else ()):
                         self.controls[(domain, block.item)] = ReportControl(self, domain, block)
+        buffered = [rcb for rcb in self.controls.values() if rcb.buffered]
+        if server.report_memory is not None and buffered:
+            self.buffer_bytes = server.report_memory // len(buffered)
+            for rcb in buffered:
+                rcb.max_bytes = self.buffer_bytes
         # each data set member's blocks and places in their data sets, by (domain, item): what a change reaches
         self._index: Optional[dict[tuple[str, str], list[tuple[ReportControl, int]]]] = None
         self._roots: dict[int, tuple[Node, str]] = {}  # a logical node's domain, by the node's id
@@ -249,6 +284,11 @@ class ReportEngine:
         server.close_hooks.append(self._on_close)
         self.model.add_listener(self._on_change)
         self._thread.start()
+
+    @property
+    def buffer_budget(self) -> int:
+        """The memory all the BRCB buffers may take together (each keeps at least its newest entry)."""
+        return sum(rcb.max_bytes for rcb in self.controls.values() if rcb.buffered)
 
     def stop(self) -> None:
         with self._lock:
@@ -363,8 +403,8 @@ class ReportEngine:
         if rcb.buffered:
             entry_id = rcb.attr("EntryID")
             start = int.from_bytes(entry_id.value, "big") if isinstance(entry_id, OctetStringData) else 0
-            for entry in [e for e in rcb.buffer if e.entry_id > start]:
-                self._send(rcb, entry)
+            for packed in [p for p in rcb.buffer if _entry_id(p) > start]:
+                self._send(rcb, _Entry.unpack(packed))
         self._schedule_integrity(rcb)
 
     def _schedule_integrity(self, rcb: ReportControl) -> None:
@@ -477,7 +517,7 @@ class ReportEngine:
         members = rcb.members()
         indexes = tuple(sorted(reasons))
         values = values or {}
-        entry = _Entry(rcb.next_entry, datetime.now(timezone.utc), indexes,
+        entry = _Entry(rcb.next_entry, encode_binary_time(datetime.now(timezone.utc)), indexes,
                        protocol.access_results([values[i] if i in values else self.model.read(members[i])
                                                 for i in indexes]),
                        b"".join(encode_data(reasons[i].to_bitstring()) for i in indexes))
@@ -503,7 +543,7 @@ class ReportEngine:
         if opt.sequence_number:
             values.append(UIntData(sq_num))
         if opt.report_time_stamp:
-            values.append(RawData(0x8C, encode_binary_time(entry.time)))
+            values.append(RawData(0x8C, entry.time))
         if opt.data_set_name:
             values.append(rcb.attr("DatSet") or VisibleStringData(""))
         if rcb.buffered and opt.buffer_overflow:
@@ -526,7 +566,7 @@ class ReportEngine:
             # EntryID and TimeOfEntry name the last entry sent: a client that enables the block again without
             # writing EntryID gets what was buffered since (what a VMC7 does when IEDscout reconnects).
             rcb.set_attr("EntryID", OctetStringData(entry.entry_id.to_bytes(8, "big")))
-            rcb.set_attr("TimeOfEntry", RawData(0x8C, encode_binary_time(entry.time)))
+            rcb.set_attr("TimeOfEntry", RawData(0x8C, entry.time))
         connection = rcb.owner
         if connection is not None:
             self.server.broadcast(protocol.information_report(values, list_name="RPT", encoded=encoded), to=connection)  # type: ignore[arg-type]

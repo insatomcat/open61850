@@ -158,6 +158,7 @@ import queue  # noqa: E402
 import socket  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
+import tracemalloc  # noqa: E402
 
 from open61850.mms import decode_report, rcb  # noqa: E402
 
@@ -313,6 +314,40 @@ def test_buffer_bounded_in_bytes(model: IedModel) -> None:
             rcb.enable(client, BRCBS[0], settings)
             (replay,) = _reports(q, 0.2)
             assert replay.buf_ovfl and replay.entries[0].value == BoolData(True)  # the last change, three dropped
+
+
+def test_the_buffer_counts_the_memory_it_takes(server: MmsServer, model: IedModel) -> None:
+    from open61850.server import reporting
+
+    assert server.reports is not None
+    block = server.reports.controls[(PROT, "LLN0$BR$brcbTrip01")]
+    with MmsClient.connect("127.0.0.1", server.port) as client:
+        rcb.enable(client, BRCBS[0], rcb.RcbSettings(intg_pd_ms=0, purge_buf=True))
+        tracemalloc.start()
+        try:
+            for _ in range(200):  # general interrogations: every member
+                client.write(f"{PROT}/LLN0$BR$brcbTrip01$GI", BoolData(True))
+            snapshot = tracemalloc.take_snapshot()
+        finally:
+            tracemalloc.stop()
+        rcb.disable(client, BRCBS[0])
+    assert len(block.buffer) == 201
+    # what the engine still holds of what it allocated: the entries and the deque (and the last SqNum, EntryID...)
+    held = sum(s.size for s in snapshot.filter_traces([tracemalloc.Filter(True, reporting.__file__)]).statistics("filename"))
+    assert held <= block.buffer_bytes <= 1.25 * held  # the count covers it, allocator steps included
+
+
+def test_report_memory_is_shared_by_every_brcb(model: IedModel) -> None:
+    with MmsServer(model, "127.0.0.1", 0, report_memory=100_000) as server:
+        server.start()
+        assert server.reports is not None
+        buffered = [r for r in server.reports.controls.values() if r.buffered]
+        assert len(buffered) > 1 and {r.max_bytes for r in buffered} == {100_000 // len(buffered)}
+        assert server.reports.buffer_budget <= 100_000
+    with MmsServer(model, "127.0.0.1", 0, report_buffer_bytes=5000) as server:
+        server.start()
+        assert server.reports is not None
+        assert server.reports.buffer_budget == 5000 * len(buffered)
 
 
 def test_a_buffered_entry_is_one_object_for_the_collector(server: MmsServer, model: IedModel) -> None:
