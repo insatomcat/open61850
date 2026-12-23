@@ -4,7 +4,7 @@
 #
 # Release what main holds since the last version:
 #
-#   tools/release [--no-check] [--no-push] [-m TEXT] [VERSION]
+#   tools/release [--no-check] [--no-wait] [--no-push] [-m TEXT] [VERSION]
 #
 # VERSION is X.Y.Z (a leading v is dropped) and must come after the latest
 # version of the changelog. The changelog's "## Unreleased" becomes
@@ -28,26 +28,33 @@
 # the version; when one has not, every file is put back and nothing is
 # committed.
 #
+# Then main is pushed as it is and its tests workflow followed on GitHub with
+# gh (--no-wait skips it; --no-push too): the other systems, libiec61850 and
+# the native engine, which the machine at hand does not test. When it fails
+# nothing has changed: correct main and start again.
+#
 # Without VERSION, the release is the next bugfix of the changelog's latest
 # version (0.9.15 after 0.9.14).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 check=1
+wait=1
 push=1
 message=
 while [[ $# -gt 0 ]]; do
     case $1 in
         --no-check) check=0 ;;
+        --no-wait) wait=0 ;;
         --no-push) push=0 ;;
         -m) [[ $# -ge 2 ]] || { echo "-m needs a text" >&2; exit 2; }; message=$2; shift ;;
-        -h|--help) sed -n '5,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '5,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) echo "unknown option $1" >&2; exit 2 ;;
         *) break ;;
     esac
     shift
 done
-[[ $# -le 1 ]] || { echo "usage: $0 [--no-check] [--no-push] [-m TEXT] [VERSION]" >&2; exit 2; }
+[[ $# -le 1 ]] || { echo "usage: $0 [--no-check] [--no-wait] [--no-push] [-m TEXT] [VERSION]" >&2; exit 2; }
 
 changelog=CHANGELOG.md
 init=src/open61850/__init__.py
@@ -74,6 +81,7 @@ awk '/^## / { on = ($0 == "## Unreleased"); next } on && NF { found = 1 } END { 
     || die "the Unreleased section of $changelog is empty"
 if [[ $push == 1 ]]; then
     git remote get-url origin >/dev/null 2>&1 || die "no origin to push to (--no-push keeps the release local)"
+    [[ $wait == 0 ]] || command -v gh >/dev/null || die "gh follows the tests on GitHub: install it, or --no-wait"
 fi
 
 echo "Releasing $version, after $last"
@@ -87,6 +95,20 @@ if [[ $check == 1 ]]; then
     if "$python" -m mypy --version >/dev/null 2>&1; then "$python" -m mypy; else echo "mypy: not installed, skipped"; fi
     if command -v cargo >/dev/null; then cargo test -q --manifest-path native/Cargo.toml -p open61850-core
     else echo "cargo: not on the PATH, the Rust core's tests skipped"; fi
+fi
+
+if [[ $push == 1 && $wait == 1 ]]; then
+    head=$(git rev-parse HEAD)
+    git push origin main
+    echo "Waiting for the tests of ${head:0:7} on GitHub"
+    run=
+    for _ in {1..30}; do  # the run appears a few seconds after the push
+        run=$(gh run list --workflow tests.yml --commit "$head" --limit 1 --json databaseId --jq '.[0].databaseId')
+        [[ -z $run ]] || break
+        sleep "${RELEASE_POLL_S:-5}"
+    done
+    [[ -n $run ]] || die "no tests run for $head on GitHub"
+    gh run watch "$run" --exit-status --interval 15 >/dev/null || die "the tests failed on GitHub: gh run view $run --log-failed"
 fi
 
 # From here files change: put them back unless the commit is made.

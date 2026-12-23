@@ -19,7 +19,9 @@ Tests that need Linux and root (AF_PACKET capture and publication) skip themselv
 
 ## Releasing
 
-`tools/release [VERSION]` cuts a version from main: the changelog's `## Unreleased` section becomes the version's, every file that carries the version takes it (Python, the open61850-rt pin, the Cargo workspace and lock files, the C API's README), the tests run, and the commit `Version X.Y.Z` and its tag `vX.Y.Z` are pushed. The tag starts `.github/workflows/release.yml`: open61850 and open61850-rt to PyPI, then the GitHub release with libopen61850. `--no-push` keeps them local, `--help` says the rest.
+`tools/release [VERSION]` cuts a version from main: the changelog's `## Unreleased` section becomes the version's, every file that carries the version takes it (Python, the open61850-rt pin, the Cargo workspace and lock files, the C API's README), the tests run, main is pushed and its CI followed with `gh` until it passes (`--no-wait` skips it), then the commit `Version X.Y.Z` and its tag `vX.Y.Z` are pushed. The tag starts `.github/workflows/release.yml`: open61850 and open61850-rt to PyPI, then the GitHub release with libopen61850. `--no-push` keeps them local, `--help` says the rest.
+
+The workflows name their actions by commit, the version in a comment: `git ls-remote --tags https://github.com/OWNER/ACTION` gives the next one.
 
 ## Rules of the house
 
