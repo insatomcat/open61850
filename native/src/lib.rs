@@ -33,6 +33,8 @@ mod synchrophasor;
 const NS_PER_S: i64 = 1_000_000_000;
 /// A frame sent this late (ns) makes the engine skip to the frame now due (`sv_publisher.RESYNC_NS`).
 const RESYNC_NS: i64 = NS_PER_S;
+/// The longest sleep between two looks at `stop()`: a start time an hour ahead, or a clock stepped back.
+const SLEEP_SLICE_NS: i64 = NS_PER_S / 10;
 
 #[derive(Clone)]
 struct Wave {
@@ -390,6 +392,8 @@ struct Config {
 struct Engine {
     config: Arc<Config>,
     counters: Arc<Counters>,
+    started: AtomicBool,
+    // Never held while the thread sets itself up or ends: whoever waits for it would keep the GIL those need.
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -533,6 +537,7 @@ impl Engine {
                 clock: Clock::default(),
             }),
             counters: Arc::new(Counters::default()),
+            started: AtomicBool::new(false),
             thread: Mutex::new(None),
         })
     }
@@ -581,29 +586,19 @@ impl Engine {
 
     /// Open the socket, then send from a thread of its own until `stop()`.
     fn start(&self, py: Python<'_>) -> PyResult<()> {
-        let mut guard = self.thread.lock().unwrap();
-        if guard.is_some() {
+        if self.started.swap(true, Ordering::SeqCst) {
             return Err(PyRuntimeError::new_err("already started"));
         }
-        let fd = open_socket(&self.config.iface).map_err(PyOSError::new_err)?;
-        let config = Arc::clone(&self.config);
-        let counters = Arc::clone(&self.counters);
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
-        let handle = std::thread::Builder::new()
-            .name("sv-engine".into())
-            .spawn(move || run(fd, &config, &counters, ready_tx))
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let setup = py.detach(move || ready_rx.recv());
-        match setup {
-            Ok(Ok(())) => {
-                *guard = Some(handle);
+        let launched = self.launch(py);
+        match launched {
+            Ok(handle) => {
+                *self.thread.lock().unwrap() = Some(handle);
                 Ok(())
             }
-            Ok(Err(msg)) => {
-                let _ = handle.join();
-                Err(PyOSError::new_err(msg))
+            Err(e) => {
+                self.started.store(false, Ordering::SeqCst);
+                Err(e)
             }
-            Err(_) => Err(PyRuntimeError::new_err("the engine thread ended during setup")),
         }
     }
 
@@ -627,6 +622,29 @@ impl Engine {
         d.set_item("trajectory_underruns", c.trajectory_underruns.load(Ordering::Relaxed))?;
         d.set_item("skipped_frames", c.skipped_frames.load(Ordering::Relaxed))?;
         Ok(d)
+    }
+}
+
+impl Engine {
+    /// The thread, once it is ready to send.
+    fn launch(&self, py: Python<'_>) -> PyResult<JoinHandle<()>> {
+        let fd = open_socket(&self.config.iface).map_err(PyOSError::new_err)?;
+        let config = Arc::clone(&self.config);
+        let counters = Arc::clone(&self.counters);
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let handle = std::thread::Builder::new()
+            .name("sv-engine".into())
+            .spawn(move || run(fd, &config, &counters, ready_tx))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let setup = py.detach(move || ready_rx.recv());
+        match setup {
+            Ok(Ok(())) => Ok(handle),
+            Ok(Err(msg)) => {
+                let _ = handle.join();
+                Err(PyOSError::new_err(msg))
+            }
+            Err(_) => Err(PyRuntimeError::new_err("the engine thread ended during setup")),
+        }
     }
 }
 
@@ -672,6 +690,9 @@ fn setup_thread(config: &Config) -> Result<(), String> {
     // SAFETY: affinity and scheduling of the calling thread.
     unsafe {
         if let Some(cpu) = config.cpu {
+            if cpu >= libc::CPU_SETSIZE as usize {
+                return Err(format!("no CPU {cpu}"));
+            }
             let mut set: libc::cpu_set_t = std::mem::zeroed();
             libc::CPU_SET(cpu, &mut set);
             if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
@@ -746,6 +767,13 @@ fn run(fd: i32, config: &Config, counters: &Counters, ready: mpsc::Sender<Result
         }
         if underruns > 0 {
             counters.trajectory_underruns.fetch_add(underruns, Ordering::Relaxed);
+        }
+        // The last sleep, the one that ends at the frame's time, is a single one.
+        while target - now_ns() > 2 * SLEEP_SLICE_NS && !counters.stop.load(Ordering::Relaxed) {
+            sleep_until(now_ns() + SLEEP_SLICE_NS);
+        }
+        if counters.stop.load(Ordering::Relaxed) {
+            break;
         }
         sleep_until(target);
         let lateness = now_ns() - target;
@@ -842,6 +870,7 @@ enum OwnedLeaf {
     VisibleString(Vec<u8>),
     MmsString(Vec<u8>),
     UtcTime(UtcTime),
+    BinaryTime([u8; 6]),
     Raw(u32, Vec<u8>),
 }
 
@@ -868,6 +897,11 @@ fn flatten(obj: &Bound<'_, PyAny>, out: &mut Vec<Owned>) -> PyResult<()> {
             attr("value")?.extract::<String>()?.chars().map(|c| if c.is_ascii() { c as u8 } else { b'?' }).collect(),
         ),
         "MmsStringData" => OwnedLeaf::MmsString(attr("value")?.extract::<String>()?.into_bytes()),
+        "TimestampData" if attr("binary")?.extract()? => {
+            let raw = obj.py().import("open61850.data")?.getattr("encode_binary_time")?.call1((attr("value")?,))?;
+            let octets: Vec<u8> = raw.extract()?;
+            OwnedLeaf::BinaryTime(octets.try_into().map_err(|_| PyValueError::new_err("bad binary-time"))?)
+        }
         "TimestampData" => OwnedLeaf::UtcTime(utc_time(&attr("value")?, &attr("quality")?)?),
         "RawData" => OwnedLeaf::Raw(attr("tag")?.extract()?, attr("value")?.extract()?),
         "StructureData" | "ArrayData" => {
@@ -900,6 +934,7 @@ fn borrow(owned: &Owned) -> Data<'_> {
             OwnedLeaf::VisibleString(s) => Data::VisibleString(s),
             OwnedLeaf::MmsString(s) => Data::MmsString(s),
             OwnedLeaf::UtcTime(t) => Data::UtcTime(*t),
+            OwnedLeaf::BinaryTime(t) => Data::BinaryTime(*t),
             OwnedLeaf::Raw(tag, value) => Data::Raw { tag: *tag, value },
         },
     }

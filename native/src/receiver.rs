@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use open61850_core::ethernet::SIMULATION_BIT;
 use open61850_core::sv;
 use pyo3::exceptions::{PyIndexError, PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -139,7 +140,7 @@ impl Shared {
             c.other.fetch_add(1, Ordering::Relaxed);
             return 0;
         }
-        let simulation = frame.header.reserved1 & 0x8000 != 0;
+        let simulation = frame.header.reserved1 & SIMULATION_BIT != 0;
         let mut kept = 0usize;
         for (k, rec) in scratch.iter_mut() {
             if simulation {
@@ -171,6 +172,8 @@ struct Running {
 #[pyclass(module = "open61850_rt")]
 pub struct Receiver {
     shared: Arc<Shared>,
+    started: AtomicBool,
+    // Never held while the thread sets itself up or ends: whoever waits for it would keep the GIL those need.
     running: Mutex<Option<Running>>,
     cpu: Option<usize>,
     rt_priority: Option<i32>,
@@ -212,6 +215,7 @@ impl Receiver {
                 counters: Counters::default(),
                 stop: AtomicBool::new(false),
             }),
+            started: AtomicBool::new(false),
             running: Mutex::new(None),
             cpu,
             rt_priority,
@@ -251,13 +255,14 @@ impl Receiver {
         Ok(out)
     }
 
-    /// Block until some stream `k` holds `need[k]` records, or `timeout` s (negative: no end); false on timeout.
+    /// Block until some stream `k` holds `need[k]` records, or `timeout` s (negative, infinite or beyond what
+    /// a clock holds: no end); false on timeout.
     fn wait(&self, py: Python<'_>, need: Vec<usize>, timeout: f64) -> PyResult<bool> {
         let sh = &self.shared;
         if need.len() != sh.ids.len() {
             return Err(PyValueError::new_err("one need per stream"));
         }
-        let deadline = (timeout >= 0.0).then(|| Instant::now() + Duration::from_secs_f64(timeout));
+        let deadline = Duration::try_from_secs_f64(timeout).ok().and_then(|t| Instant::now().checked_add(t));
         let sh = Arc::clone(sh);
         Ok(py.detach(move || {
             let mut g = sh.signal.lock().unwrap();
@@ -303,40 +308,45 @@ impl Receiver {
         next_slot: usize,
         outgoing: bool,
     ) -> PyResult<()> {
-        let mut guard = self.running.lock().unwrap();
-        if guard.is_some() {
-            return Err(PyRuntimeError::new_err("already started"));
-        }
         if ring == 0 || slots == 0 || next_slot >= slots || slot_size < 64 {
             return Err(PyValueError::new_err("a ring of slots of at least 64 octets, next_slot inside it"));
+        }
+        if self.started.swap(true, Ordering::SeqCst) {
+            return Err(PyRuntimeError::new_err("already started"));
         }
         let base = ring;
         let shared = Arc::clone(&self.shared);
         shared.stop.store(false, Ordering::SeqCst);
         let (cpu, prio) = (self.cpu, self.rt_priority);
         let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let handle = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("sv-receiver".into())
-            .spawn(move || ring_loop(&shared, fd, base, slot_size, slots, next_slot, outgoing, cpu, prio, tx))
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        match py.detach(move || rx.recv()) {
-            Ok(Ok(())) => {
-                *guard = Some(Running { handle });
-                Ok(())
-            }
-            Ok(Err(msg)) => {
-                let _ = handle.join();
-                Err(PyOSError::new_err(msg))
-            }
-            Err(_) => Err(PyRuntimeError::new_err("the receiver thread ended during setup")),
-        }
+            .spawn(move || ring_loop(&shared, fd, base, slot_size, slots, next_slot, outgoing, cpu, prio, tx));
+        let error = match spawned {
+            Ok(handle) => match py.detach(move || rx.recv()) {
+                Ok(Ok(())) => {
+                    *self.running.lock().unwrap() = Some(Running { handle });
+                    return Ok(());
+                }
+                Ok(Err(msg)) => {
+                    let _ = handle.join();
+                    PyOSError::new_err(msg)
+                }
+                Err(_) => PyRuntimeError::new_err("the receiver thread ended during setup"),
+            },
+            Err(e) => PyRuntimeError::new_err(e.to_string()),
+        };
+        self.started.store(false, Ordering::SeqCst);
+        Err(error)
     }
 
     /// Stop the thread; the slot it would have read next.
     fn stop(&self, py: Python<'_>) -> Option<usize> {
         self.shared.stop.store(true, Ordering::SeqCst);
         let Running { handle } = self.running.lock().unwrap().take()?;
-        py.detach(move || handle.join().ok())
+        let next_slot = py.detach(move || handle.join().ok());
+        self.started.store(false, Ordering::SeqCst);
+        next_slot
     }
 
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -371,6 +381,9 @@ fn setup(cpu: Option<usize>, prio: Option<i32>) -> Result<(), String> {
     // SAFETY: affinity and scheduling of the calling thread.
     unsafe {
         if let Some(cpu) = cpu {
+            if cpu >= libc::CPU_SETSIZE as usize {
+                return Err(format!("no CPU {cpu}"));
+            }
             let mut set: libc::cpu_set_t = std::mem::zeroed();
             libc::CPU_SET(cpu, &mut set);
             if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {

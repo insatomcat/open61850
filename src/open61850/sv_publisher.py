@@ -59,7 +59,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union, overload
 
-from . import ber, sv
+from . import ber, ethernet, sv
 
 __all__ = [
     "SIMULATION_BIT",
@@ -84,7 +84,7 @@ __all__ = [
     "main",
 ]
 
-SIMULATION_BIT = 0x8000  # Reserved1 bit 15 (IEC 61850-9-2 Ed2.1): the stream is simulated
+SIMULATION_BIT = ethernet.SIMULATION_BIT
 _I_SCALE = 1000  # 9-2LE: currents in mA
 _V_SCALE = 100  # 9-2LE: voltages in 10 mV
 
@@ -105,6 +105,12 @@ class Wave:
     scale: float = 1.0
     quality: int = 0
 
+    def __post_init__(self) -> None:
+        if not all(map(math.isfinite, (self.amplitude, self.phase_deg, self.freq_hz, self.offset, self.scale))):
+            raise ValueError(f"a wave needs finite numbers: {self}")
+        if not 0 <= self.quality <= 0xFFFFFFFF:
+            raise ValueError(f"quality {self.quality} does not fit 32 bits")
+
     def value(self, second: int, smp_cnt: int, rate: int, shift_ns: int = 0) -> int:
         """The INT32 sent for sample ``smp_cnt`` of UNIX second ``second``.
 
@@ -118,7 +124,7 @@ class Wave:
             # their precision: frac(f * s) needs ~37 bits, leaving ~16 for the fraction.
             cycles = math.fmod(self.freq_hz * second, 1.0) + self.freq_hz * smp_cnt / rate - self.freq_hz * shift_ns / 1e9
             x = self.offset + self.amplitude * math.sin(2.0 * math.pi * cycles + math.radians(self.phase_deg))
-        return _int32(round(x * self.scale))
+        return _int32(x * self.scale)
 
 
 @dataclass(frozen=True)
@@ -135,6 +141,10 @@ class Fault:
     offset_s: int = 0
     start_smp: int = 0
     duration_s: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.duration_s is not None and not math.isfinite(self.duration_s):
+            raise ValueError("duration_s must be a finite number")
 
     def active(self, second: int, smp_cnt: int, rate: int) -> bool:
         cycle = max(1, self.cycle_s)
@@ -179,6 +189,18 @@ class PackedRows(Sequence[tuple[int, ...]]):
         return array.array(typecode, self.data).tobytes()
 
 
+def _check_range(rows: Union[tuple[tuple[int, ...], ...], PackedRows], typecode: str, low: int, high: int,
+                 what: str) -> None:
+    if isinstance(rows, PackedRows):
+        if rows.data.typecode == typecode and rows.data.itemsize == 4:
+            return
+        out = min(rows.data) < low or max(rows.data) > high
+    else:
+        out = any(row and (min(row) < low or max(row) > high) for row in rows)
+    if out:
+        raise ValueError(f"the {what} of a playback must be from {low} to {high}")
+
+
 @dataclass(frozen=True)
 class Playback:
     """Recorded samples sent instead of the waveforms (and of the fault).
@@ -217,6 +239,9 @@ class Playback:
                 raise ValueError("every sample must have the same number of channels")
         if self.repeat_s is not None and self.repeat_s < 1:
             raise ValueError("repeat_s must be at least 1")
+        _check_range(self.values, "i", -(1 << 31), (1 << 31) - 1, "values")
+        if self.qualities is not None:
+            _check_range(self.qualities, "I", 0, 0xFFFFFFFF, "qualities")
 
     @property
     def channels(self) -> int:
@@ -257,29 +282,40 @@ class Playback:
         return cls(packed(values, "i"), qualities=None if qualities is None else packed(qualities, "I"), **kwargs)
 
     @classmethod
-    def from_sv_frames(cls, frames: Iterable[bytes], sv_id: str, **kwargs: Any) -> Playback:
-        """The samples of stream ``sv_id`` in captured SV frames (INT32 + quality data sets), in order.
+    def from_sv_frames(cls, frames: Iterable[bytes], sv_id: str, *, rate: Optional[int] = None,
+                       **kwargs: Any) -> Playback:
+        """The samples of stream ``sv_id`` in captured SV frames (INT32 + quality data sets), each at its smpCnt.
 
-        Frames of other streams, and samples whose smpCnt came among the last
-        64 (a duplicated frame), are skipped.
+        Frames of other streams, and samples received already (a duplicated
+        frame), are skipped; a late one takes its place. A sample the
+        capture lacks repeats the one before with the quality invalid, so
+        that the others keep their time. ``rate`` is where smpCnt wraps
+        (samples per second): by default the frames' smpRate when smpMod
+        says per second, else learnt from the highest smpCnt before a wrap.
+        A smpCnt back by more than 64, or ahead by half a second or more, is
+        the stream starting again: it is played right after the samples
+        before it.
         """
-        values: list[tuple[int, ...]] = []
-        qualities: list[tuple[int, ...]] = []
-        recent: collections.deque[int] = collections.deque(maxlen=64)
+        received: list[tuple[int, tuple[tuple[int, int], ...]]] = []
+        highest = 0
+        wrapped = False
         for raw in frames:
             decoded = sv.decode_sv_frame(raw)
             if decoded is None:
                 continue
             for asdu in decoded[1].asdus:
-                if asdu.sv_id != sv_id or asdu.smp_cnt in recent:
+                if asdu.sv_id != sv_id:
                     continue
-                recent.append(asdu.smp_cnt)
-                pairs = sv.decode_int32_samples(asdu.sample)
-                values.append(tuple(v for v, _q in pairs))
-                qualities.append(tuple(q for _v, q in pairs))
-        if not values:
+                wrapped = wrapped or (bool(received) and received[-1][0] - asdu.smp_cnt > _LATE_SAMPLES)
+                highest = max(highest, asdu.smp_cnt)
+                if rate is None and asdu.smp_rate and asdu.smp_mod == 1:  # samples per second
+                    rate = asdu.smp_rate
+                received.append((asdu.smp_cnt, tuple(sv.decode_int32_samples(asdu.sample))))
+        if not received:
             raise ValueError(f"no sample of {sv_id!r} in the frames")
-        return cls(tuple(values), qualities=tuple(qualities), **kwargs)
+        rows = _in_order(received, rate or (highest + 1 if wrapped else None))
+        return cls(tuple(tuple(v for v, _q in row) for row in rows),
+                   qualities=tuple(tuple(q for _v, q in row) for row in rows), **kwargs)
 
     @classmethod
     def from_comtrade(cls, record: Any, channels: Sequence[Union[int, str, None]], rate: int,
@@ -301,12 +337,42 @@ class Playback:
                 columns.append(None)
                 continue
             resampled = resample(times, record.analog(ref), rate)
-            columns.append([_int32(round(x * scale)) for x in resampled])
+            columns.append([_int32(x * scale) for x in resampled])
         length = max((len(c) for c in columns if c is not None), default=0)
         if not length:
             raise ValueError("no channel taken from the record")
         rows = tuple(tuple(0 if c is None else c[n] for c in columns) for n in range(length))
         return cls(rows, **kwargs)
+
+
+_LATE_SAMPLES = 64  # a captured smpCnt this far back is a late or repeated sample, further back a new start
+_INVALID = 1  # the validity of a quality
+
+
+def _in_order(received: Sequence[tuple[int, tuple[tuple[int, int], ...]]],
+              wrap: Optional[int]) -> list[tuple[tuple[int, int], ...]]:
+    """The (value, quality) pairs of captured samples at their smpCnt, the ones missing filled in."""
+    rows: list[Optional[tuple[tuple[int, int], ...]]] = []
+    last = None  # smpCnt of the last row
+    for smp_cnt, pairs in received:
+        ahead = 1 if last is None else smp_cnt - last
+        if wrap is not None and last is not None and max(smp_cnt, last) < wrap:
+            ahead %= wrap
+            if ahead >= wrap // 2:
+                ahead -= wrap
+        if -_LATE_SAMPLES < ahead <= 0:
+            at = len(rows) - 1 + ahead
+            if at >= 0 and rows[at] is None:
+                rows[at] = pairs
+            continue
+        if ahead > 0:
+            rows += [None] * (ahead - 1)
+        rows.append(pairs)
+        last = smp_cnt
+    out: list[tuple[tuple[int, int], ...]] = []
+    for row in rows:
+        out.append(row if row is not None else tuple((value, _INVALID) for value, _quality in out[-1]))
+    return out
 
 
 _TWO_PI = 2.0 * math.pi
@@ -316,6 +382,15 @@ _NS = 1_000_000_000
 def _wrap(angle: float) -> float:
     """``angle`` brought into [-pi, pi) (the native engine does the same operations)."""
     return angle - _TWO_PI * math.floor(angle / _TWO_PI + 0.5)
+
+
+def _point(phasors: Sequence[tuple[float, float]], channels: int) -> tuple[tuple[float, float], ...]:
+    point = tuple((float(m), float(a)) for m, a in phasors)
+    if len(point) != channels:
+        raise ValueError(f"a point needs {channels} phasors, not {len(point)}")
+    if not all(math.isfinite(m) and math.isfinite(a) for m, a in point):
+        raise ValueError("a point needs finite magnitudes and angles")
+    return point
 
 
 class Trajectory:
@@ -356,9 +431,7 @@ class Trajectory:
         self._lock = threading.Lock()
 
     def push(self, t_ns: int, phasors: Sequence[tuple[float, float]]) -> None:
-        point = tuple((float(m), float(a)) for m, a in phasors)
-        if len(point) != self.channels:
-            raise ValueError(f"a point needs {self.channels} phasors, not {len(point)}")
+        point = _point(phasors, self.channels)
         with self._lock:
             if self._points and t_ns <= self._points[-1][0]:
                 raise ValueError("trajectory points must come in increasing time")
@@ -576,8 +649,11 @@ def _phasor_sum(waves: Sequence[Wave], freq_hz: float, scale: float) -> Wave:
     return Wave(amplitude, math.degrees(math.atan2(im, re)), freq_hz, scale=scale)
 
 
-def _int32(value: int) -> int:
-    return max(-(1 << 31), min((1 << 31) - 1, value))
+def _int32(value: float) -> int:
+    """``value`` rounded (half to even), held to an INT32, 0 for NaN: as the native engine does."""
+    if value != value:
+        return 0
+    return round(max(-2147483648.0, min(2147483647.0, value)))
 
 
 # --- frames ------------------------------------------------------------------
@@ -683,7 +759,7 @@ def _samples(stream: SvStream, second: int, smp_cnt: int, rate: int, shift_ns: i
     if stream.trajectory is not None:
         phasors = stream.trajectory.values(second, smp_cnt, rate, shift_ns)
         if phasors is not None:
-            return [(_int32(round(m * math.cos(angle) * w.scale)), w.quality) for (m, angle), w in zip(phasors, stream.waves)]
+            return [(_int32(m * math.cos(angle) * w.scale), w.quality) for (m, angle), w in zip(phasors, stream.waves)]
     waves = stream.waves_at(*_true_sample(second, smp_cnt, rate, shift_ns), rate)
     return [(w.value(second, smp_cnt, rate, shift_ns), w.quality) for w in waves]
 
@@ -732,6 +808,9 @@ class PublisherStats:
     engine: str = ""
 
 
+_MAX_RATE = 65536  # smpCnt goes from 0 to the rate less one, in 16 bits
+
+
 @dataclass
 class Publisher:
     """Sends SV streams from ``iface``.
@@ -752,6 +831,10 @@ class Publisher:
     clock: Clock = field(default_factory=Clock)
 
     def __post_init__(self) -> None:
+        if not 1 <= self.asdus_per_frame <= 16:
+            raise ValueError("asdus_per_frame must be 1 to 16")
+        if not 1 <= self.rate <= _MAX_RATE:
+            raise ValueError(f"rate must be 1 to {_MAX_RATE}: smpCnt has 16 bits")
         if self.rate % self.asdus_per_frame:
             raise ValueError("rate must be a multiple of asdus_per_frame")
         if self.engine not in ("auto", "native", "python"):
@@ -770,14 +853,18 @@ class Publisher:
         return "native" if native_available() else "python"
 
     def start(self, at_second: Optional[int] = None) -> None:
-        """Start sending at the next whole second (or at UNIX second ``at_second``)."""
+        """Start sending at the next whole second (or at UNIX second ``at_second``).
+
+        A start that fails (no such interface, no permission) can be tried again.
+        """
         if self._runner is not None:
             raise RuntimeError("already started")
         if not self.streams:
             raise ValueError("no stream to publish")
         start = at_second if at_second is not None else int(time.time()) + 1
-        self.streams = [_resolve_playback(s, start) for s in self.streams]
-        templates = [build_template(s, self.asdus_per_frame, self.rate) for s in self.streams]
+        streams = [_resolve_playback(s, start) for s in self.streams]
+        templates = [build_template(s, self.asdus_per_frame, self.rate) for s in streams]
+        runner: Any
         if self.engine_name == "native":
             import open61850_rt
 
@@ -790,16 +877,16 @@ class Publisher:
             if not hasattr(open61850_rt.Engine, "set_clock") and clock_states:
                 raise RuntimeError(f"open61850-rt {open61850_rt.__version__} has no merging unit clock: 0.9.22 or later")
 
-            self._runner = open61850_rt.Engine(
-                self.iface, self.rate, self.asdus_per_frame, _native_streams(self.streams, templates, self.rate),
+            runner = open61850_rt.Engine(
+                self.iface, self.rate, self.asdus_per_frame, _native_streams(streams, templates, self.rate),
                 start, self.rt_priority, self.cpu,
             )
             for st in clock_states:
-                self._runner.set_clock(*_native_clock_state(st))
+                runner.set_clock(*_native_clock_state(st))
         else:
-            self._runner = _PythonEngine(self.iface, self.rate, self.asdus_per_frame, self.streams, templates, start,
-                                         self.clock)
-        self._runner.start()
+            runner = _PythonEngine(self.iface, self.rate, self.asdus_per_frame, streams, templates, start, self.clock)
+        runner.start()
+        self.streams, self._runner = streams, runner
 
     def stop(self) -> None:
         if self._runner is not None:
@@ -815,9 +902,7 @@ class Publisher:
         if trajectory is None:
             raise ValueError(f"stream {stream} has no trajectory")
         if self._runner is not None and self.engine_name == "native":
-            if len(phasors) != trajectory.channels:
-                raise ValueError(f"a point needs {trajectory.channels} phasors, not {len(phasors)}")
-            self._runner.push(stream, int(t_ns), [(float(m), float(a)) for m, a in phasors])
+            self._runner.push(stream, int(t_ns), list(_point(phasors, trajectory.channels)))
         else:
             trajectory.push(t_ns, phasors)
 
@@ -938,7 +1023,11 @@ class _PythonEngine:
 
     def start(self) -> None:
         sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
-        sock.bind((self.iface, 0))
+        try:
+            sock.bind((self.iface, 0))
+        except OSError:
+            sock.close()
+            raise
         self._thread = threading.Thread(target=self._run, args=(sock,), name="sv-publisher", daemon=True)
         self._thread.start()
 
@@ -1049,7 +1138,7 @@ def playback_from_args(args: argparse.Namespace, channels: Sequence[Wave], start
         from .pcap import read_pcap
 
         frames = (f.data for f in read_pcap(args.replay_pcap))
-        return Playback.from_sv_frames(frames, args.replay_svid or args.svid, **timing)
+        return Playback.from_sv_frames(frames, args.replay_svid or args.svid, rate=args.rate, **timing)
     if args.comtrade:
         from .comtrade import load_comtrade
 

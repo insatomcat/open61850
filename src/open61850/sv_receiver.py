@@ -75,7 +75,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from . import sv
+from . import ethernet, sv
 
 __all__ = [
     "FLAG_SIMULATION",
@@ -157,7 +157,7 @@ class _PythonEngine:
                 st.not_sv += 1
                 return 0
             eth, pdu = decoded
-            simulation = bool(eth.reserved1 & 0x8000)
+            simulation = bool(eth.reserved1 & ethernet.SIMULATION_BIT)
             out = []
             for asdu in pdu.asdus:
                 k = self.ids.get(asdu.sv_id)

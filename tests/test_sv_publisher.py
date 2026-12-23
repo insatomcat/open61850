@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import socket
 import sys
 import threading
 import time
@@ -291,6 +292,60 @@ def test_playback_from_captured_frames() -> None:
     assert playback.qualities is not None and playback.channels == 9
     with pytest.raises(ValueError, match="no sample"):
         Playback.from_sv_frames(frames, "NOPE")
+
+
+@pytest.mark.parametrize("rate", [4000, None])
+def test_playback_from_a_capture_with_lost_samples(rate) -> None:
+    """Every sample after a loss was played early, by as many samples as were lost."""
+    source = SvStream("MU09", 0x4001, "01:0c:cd:04:00:02", "02:00:00:00:00:09", (Wave(1000), Wave(2000, 90)))
+    template = build_template(source, 1, 4000)
+
+    def frames(*counts: int) -> list[bytes]:
+        return [render_frame(template, source, 7, n, 4000) for n in counts]
+
+    captured = frames(*range(3990, 4000), 0, 1, 2, 5, 3, 6, 6, 8)  # 4 and 7 lost, 3 late, 6 twice
+    playback = Playback.from_sv_frames(captured, "MU09", rate=rate, start_second=50)
+    assert len(playback.values) == 10 + 9
+    for row, count in enumerate([*range(3990, 4000), *range(9)]):
+        lost = count in (4, 7)
+        assert list(playback.values[row]) == sample_values(source, 7, count - lost, 4000)
+        assert (playback.qualities[row][0] == 1) == lost
+    again = frames(100, 101, 3000, 3001, 2000)  # a stream that starts again: no time to keep
+    assert len(Playback.from_sv_frames(again, "MU09", rate=4000).values) == 5
+
+
+def test_values_that_no_engine_can_send_are_refused_early() -> None:
+    """They raised in the Python engine's thread, which ended: the publisher went silent."""
+    for wrong in ({"amplitude": math.nan}, {"offset": math.inf}, {"quality": 1 << 32}):
+        with pytest.raises(ValueError):
+            Wave(**wrong)
+    assert Wave(offset=1e300, scale=1e300).value(0, 0, 4000) == 2**31 - 1
+    assert Wave(offset=-1e300, scale=1e300).value(0, 0, 4000) == -(2**31)
+    with pytest.raises(ValueError, match="values"):
+        Playback([(1 << 31,)])
+    with pytest.raises(ValueError, match="qualities"):
+        Playback([(1,)], qualities=[(-1,)])
+    with pytest.raises(ValueError, match="finite"):
+        Trajectory(1).push(0, [(math.nan, 0.0)])
+    with pytest.raises(ValueError, match="16 bits"):
+        Publisher("lo", rate=96000, asdus_per_frame=8)
+    with pytest.raises(ValueError, match="asdus_per_frame"):
+        Publisher("lo", asdus_per_frame=0)
+
+
+@pytest.mark.parametrize("engine", ["python", "native"])
+def test_a_start_that_failed_can_be_tried_again(engine: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    if engine == "native":
+        pytest.importorskip("open61850_rt")
+    publisher = Publisher("no-such-if0", rate=4000, asdus_per_frame=1, engine=engine)
+    publisher.add(_pb_stream(playback=Playback([(1, 2)])))
+    if sys.platform != "linux":
+        monkeypatch.setattr(socket, "AF_PACKET", socket.AF_INET, raising=False)
+    for _ in range(2):  # the second one said "already started"
+        with pytest.raises((OSError, RuntimeError)) as refused:
+            publisher.start()
+        assert "already" not in str(refused.value)
+    assert publisher.streams[0].playback.start_second is None  # still to come with the start
 
 
 def test_command_line_replay_options(tmp_path) -> None:

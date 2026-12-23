@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import random
+import struct
 import sys
 import time
 
@@ -380,3 +381,65 @@ def test_native_engine_skips_ahead_after_a_long_delay() -> None:
         pdu = sv.decode_sv_frame(f.data)[1]  # type: ignore[index]
         late.append(f.timestamp - (int(f.timestamp) + pdu.asdus[0].smp_cnt / rate))
     assert max(abs(x) for x in late if x > -0.5) < 0.01  # each at its time from the second frame on
+
+
+def test_stop_from_another_thread_while_the_engine_starts() -> None:
+    """start() waited for its thread without the GIL but with the lock stop() takes with the GIL: both hung."""
+    import threading
+
+    try:
+        engines = [_lo_engine() for _ in range(50)]
+        engines[0].start()
+    except OSError:
+        pytest.skip("needs Linux and CAP_NET_RAW")
+    engines[0].stop()
+    with pytest.raises(RuntimeError, match="already started"):  # an engine runs once
+        engines[0].start()
+    done = threading.Event()
+
+    def race() -> None:
+        for engine in engines[1:]:
+            starter = threading.Thread(target=engine.start)
+            starter.start()
+            engine.stop()
+            starter.join()
+            engine.stop()
+        done.set()
+
+    threading.Thread(target=race, daemon=True).start()
+    assert done.wait(20)
+
+
+def _lo_engine():
+    stream = SvStream("MU01", 0x4000, "01:0c:cd:04:00:01", "02:00:00:00:00:01", (Wave(10.0),))
+    streams = _native_streams([stream], [build_template(stream, 1, 4000)], 4000)
+    return rt.Engine("lo", 4000, 1, streams, int(time.time()) + 3600, None, None)
+
+
+def test_a_cpu_that_cannot_exist_is_an_error() -> None:
+    publisher = Publisher("lo", rate=4000, asdus_per_frame=1, engine="native", cpu=100_000)
+    publisher.add(SvStream("MU01", 0x4000, "01:0c:cd:04:00:01", "02:00:00:00:00:01", (Wave(10.0),)))
+    with pytest.raises(OSError):  # it panicked in the engine's thread
+        publisher.start()
+
+
+def _phasor_unit(capacity: int):
+    taps = [1.0 / 161] * 161
+    return rt.PhasorUnit(4000, 50, 50.0, taps, 20, True, 0, capacity, 8, [([4, 5, 6], 0.01)], 1, 1_000_000,
+                         1000, False, b"\xaa\x01")
+
+
+def test_phasor_unit_refuses_a_buffer_too_small_for_its_reports() -> None:
+    """It panicked (an index out of the buffer) at some later sample."""
+    with pytest.raises(ValueError, match="capacity") as refused:
+        _phasor_unit(500)
+    least = int(str(refused.value).split()[-2])
+    unit = _phasor_unit(least)
+    record = struct.Struct("=qHBBI8i8I")
+    rng = random.Random(1)
+    n = 0
+    for _ in range(4000):  # single samples, with gaps of every size around the capacity
+        n += rng.choice([1, 1, 1, 1, 1, 1, 1, 1, rng.randint(1, least)])
+        second, smp = divmod(n, 4000)
+        unit.feed(record.pack(second * 10**9 + smp * 250_000, smp, 2, 0, 1, *range(8), *[0] * 8))
+    assert unit.counters()[0][1] == 4000

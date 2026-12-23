@@ -421,6 +421,11 @@ impl PhasorUnit {
         let est = Estimator { fs, f0, taps, half, span, class_p, reference, a, a2: a.mul(a) };
         let step = fs / rate;
         let reach = est.reach();
+        // What a report needs and a gap of half the capacity must fit in the buffer (Group::add).
+        let keep = 2 * reach + step + 1;
+        if keep >= capacity - capacity / 2 {
+            return Err(PyValueError::new_err(format!("a capacity of at least {} samples", 2 * keep + 1)));
+        }
         let mut gs = Vec::new();
         for (cols, lsb) in groups {
             if cols.len() != 3 || cols.iter().any(|&c| c >= channels) {
@@ -436,7 +441,7 @@ impl PhasorUnit {
                 next: 0,
                 centre: 0,
                 step,
-                keep: 2 * reach + step + 1,
+                keep,
                 reach,
                 fill,
                 marked: None,

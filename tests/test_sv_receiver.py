@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import socket
 import struct
 import sys
@@ -122,6 +123,8 @@ def test_wait(engine):
     assert rx.wait([1, 7], timeout=0.05) is False
     assert rx.wait([1, 6], timeout=0.05) is True
     assert rx.wait([0, 100], timeout=0) is True
+    assert rx.wait([1, 6], timeout=math.inf) is True  # the native engine panicked
+    assert rx.wait([1, 6], timeout=1e30) is True
     with pytest.raises(ValueError):
         rx.wait([1])
 

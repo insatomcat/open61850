@@ -80,6 +80,9 @@ def _leaf(rng: random.Random) -> IECData:
     if kind == 7:
         return MmsStringData(_text(rng, rng.randint(0, 20), "abc é€\U0001f600"))
     if kind == 8:
+        if rng.random() < 0.3:  # binary-time: from 1984, 65536 days
+            return TimestampData(datetime(1984, 1, 1, tzinfo=timezone.utc) + timedelta(
+                days=rng.randint(0, 0xFFFF), milliseconds=rng.randint(0, 86_399_999)), binary=True)
         return TimestampData(_time(rng), rng.randint(0, 255))
     if kind == 9:
         tag = rng.choice([0x80, 0x8C, 0x9F20, 0xBF48, 0x1F8148, 0x00])
