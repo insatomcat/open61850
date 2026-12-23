@@ -25,7 +25,7 @@ use core::fmt;
 
 use crate::ber::{self, BerError, BufferFull, Integer, Writer};
 use crate::data::{self, Data, DataError, DataList};
-use crate::ethernet::{self, Address, Frame, FrameError, Header, ETHERTYPE_GOOSE};
+use crate::ethernet::{self, Address, Frame, FrameError, Header, ETHERTYPE_GOOSE, SIMULATION_BIT};
 use crate::time::UtcTime;
 
 pub const TAG_GOOSE_PDU: u32 = 0x61;
@@ -174,7 +174,8 @@ pub fn encode_pdu<'a, D: DataList<'a> + ?Sized>(pdu: &GoosePdu<'a, D>, out: &mut
 }
 
 /// Encode a complete GOOSE Ethernet frame (without FCS or padding) into
-/// `out`; return its length.
+/// `out`; return its length. A simulated message has Reserved 1's
+/// Simulation bit set too.
 pub fn encode_frame<'a, D: DataList<'a> + ?Sized>(
     pdu: &GoosePdu<'a, D>,
     address: &Address,
@@ -189,7 +190,8 @@ pub fn encode_frame<'a, D: DataList<'a> + ?Sized>(
         return Err(EncodeError::BufferTooSmall { needed });
     }
     let mut w = Writer::new(out);
-    address.write_header(&mut w, ETHERTYPE_GOOSE, apdu_len)?;
+    let reserved1 = if pdu.simulation { SIMULATION_BIT } else { 0 };
+    address.write_header(&mut w, ETHERTYPE_GOOSE, reserved1, apdu_len)?;
     fields.write(pdu, content_len, &mut w)?;
     Ok(needed)
 }

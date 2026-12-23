@@ -93,8 +93,8 @@ def _same_value(py: Any, rs: tuple) -> bool:
         return kind == "mms" and rs[1].decode("utf-8", errors="replace") == py.value
     if isinstance(py, TimestampData):
         if kind == "utc":
-            return decode_utc_time(rs[1]) == (py.value, py.quality)
-        return kind == "btime" and (decode_binary_time(rs[1]), 0) == (py.value, py.quality)
+            return not py.binary and decode_utc_time(rs[1]) == (py.value, py.quality)
+        return kind == "btime" and py.binary and (decode_binary_time(rs[1]), 0) == (py.value, py.quality)
     if isinstance(py, RawData):
         # Tags of more than four identifier octets read as u32::MAX.
         return kind == "raw" and rs[1] == min(py.tag, 0xFFFFFFFF) and rs[2] == py.value

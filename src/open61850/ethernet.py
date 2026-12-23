@@ -23,6 +23,7 @@ __all__ = [
     "ETHERTYPE_GOOSE",
     "ETHERTYPE_GSE_MGMT",
     "ETHERTYPE_SV",
+    "SIMULATION_BIT",
     "mac_to_bytes",
     "mac_to_str",
     "EthernetFrame",
@@ -35,6 +36,7 @@ ETHERTYPE_VLAN = 0x8100
 ETHERTYPE_GOOSE = 0x88B8
 ETHERTYPE_GSE_MGMT = 0x88B9
 ETHERTYPE_SV = 0x88BA
+SIMULATION_BIT = 0x8000  # Reserved 1 (IEC 61850-8-1 and 9-2, edition 2): a test device sent the frame
 
 _HEADER_LEN = 8  # APPID + Length + Reserved 1 + Reserved 2
 

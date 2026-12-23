@@ -353,7 +353,8 @@ int32_t o61850_sv_int32_samples(o61850_bytes sample,
 
 /**
  * Encode a complete GOOSE Ethernet frame (without FCS or padding) into
- * `out`, octet for octet as open61850's Python encoder writes it.
+ * `out`, octet for octet as open61850's Python encoder writes it (with
+ * `simulation`, Reserved 1's Simulation bit too).
  * `out_len` (may be NULL) receives its length; with `O61850_ERR_BUFFER`,
  * the size needed (pass `out_size` 0 to ask for it). stNum, sqNum, t and
  * retransmission are the caller's.

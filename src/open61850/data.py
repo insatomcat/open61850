@@ -9,7 +9,7 @@ It is the value model of MMS reads, writes and reports, and of GOOSE
     [1]  0xA1  array          [9]  0x89  octet-string
     [2]  0xA2  structure      [10] 0x8A  visible-string
     [3]  0x83  boolean        [12] 0x8C  binary-time
-    [4]  0x84  bit-string     [15] 0x8F  mms-string (UTF-8)
+    [4]  0x84  bit-string     [16] 0x90  mms-string (UTF-8)
     [5]  0x85  integer        [17] 0x91  utc-time
     [6]  0x86  unsigned
     [7]  0x87  floating-point
@@ -76,13 +76,14 @@ TAG_FLOAT = 0x87
 TAG_OCTET_STRING = 0x89
 TAG_VISIBLE_STRING = 0x8A
 TAG_BINARY_TIME = 0x8C
-TAG_MMS_STRING = 0x8F
+TAG_MMS_STRING = 0x90
 TAG_UTC_TIME = 0x91
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _EPOCH_1984 = datetime(1984, 1, 1, tzinfo=timezone.utc)
 _FLOAT32_FORMAT = 0x08  # IEEE 754 single: 8 exponent bits
 _FLOAT64_FORMAT = 0x0B  # IEEE 754 double: 11 exponent bits
+_FLOAT32_NORMAL = 2.0 ** -126  # the smallest normal float32
 
 
 @dataclass
@@ -158,15 +159,18 @@ class TimestampData:
     """A utc-time or binary-time value.
 
     ``quality`` is the TimeQuality octet of a utc-time (leap seconds known,
-    clock failure, clock not synchronized, 5-bit accuracy).
+    clock failure, clock not synchronized, 5-bit accuracy). ``binary``: a
+    binary-time (TimeOfDay with its date, to the millisecond), written back
+    as one.
     """
 
     value: datetime
     quality: int = 0
+    binary: bool = field(default=False, compare=False)  # the same time in another type: equal
 
     def __repr__(self) -> str:
         q = f", q=0x{self.quality:02x}" if self.quality else ""
-        return f"timestamp({self.value.isoformat()}{q})"
+        return f"timestamp({self.value.isoformat()}{q}{', binary' if self.binary else ''})"
 
 
 @dataclass
@@ -256,7 +260,9 @@ def _shortest_float32(raw: bytes) -> float:
     exact = struct.unpack("!f", raw)[0]
     if exact != exact or exact in (float("inf"), float("-inf")):
         return exact
-    for digits in range(1, 10):
+    # Six digits always survive a float32 (the shorter ones come out of them: 1.10000 is 1.1), except for a
+    # subnormal, which has fewer.
+    for digits in range(6 if abs(exact) >= _FLOAT32_NORMAL else 1, 10):
         candidate = float(f"{exact:.{digits}g}")
         try:
             if struct.pack("!f", candidate) == raw:
@@ -290,16 +296,18 @@ def decode_data(tag: int, value: bytes) -> IECData:
     if tag in (TAG_VISIBLE_STRING, 0x1A, 0x80):  # IA5/VisibleString variants seen in the field
         return VisibleStringData(value.decode("ascii", errors="replace"))
     if tag == TAG_BINARY_TIME and len(value) == 6:
-        return TimestampData(decode_binary_time(value))
+        return TimestampData(decode_binary_time(value), binary=True)
     if tag == TAG_MMS_STRING:
         return MmsStringData(value.decode("utf-8", errors="replace"))
     if tag == TAG_UTC_TIME and len(value) >= 8:
         dt, quality = decode_utc_time(value)
         return TimestampData(dt, quality)
-    if tag == TAG_ARRAY:
-        return ArrayData(decode_data_sequence(value))
-    if tag == TAG_STRUCTURE:
-        return StructureData(decode_data_sequence(value))
+    if tag == TAG_ARRAY or tag == TAG_STRUCTURE:
+        try:
+            members = decode_data_sequence(value)
+        except RecursionError:  # some 400 levels: no data model has them
+            raise ber.BerError("Data nested too deep") from None
+        return ArrayData(members) if tag == TAG_ARRAY else StructureData(members)
     return RawData(tag, bytes(value))
 
 
@@ -356,6 +364,8 @@ def encode_data(d: IECData) -> bytes:
     if isinstance(d, MmsStringData):
         return ber.encode_tlv(TAG_MMS_STRING, d.value.encode("utf-8"))
     if isinstance(d, TimestampData):
+        if d.binary:
+            return ber.encode_tlv(TAG_BINARY_TIME, encode_binary_time(d.value))
         return ber.encode_tlv(TAG_UTC_TIME, encode_utc_time(d.value, d.quality))
     if isinstance(d, StructureData):
         return ber.encode_tlv(TAG_STRUCTURE, b"".join(encode_data(m) for m in d.members))

@@ -16,6 +16,9 @@ pub const ETHERTYPE_GOOSE: u16 = 0x88B8;
 pub const ETHERTYPE_GSE_MGMT: u16 = 0x88B9;
 pub const ETHERTYPE_SV: u16 = 0x88BA;
 
+/// Reserved 1's Simulation bit (IEC 61850-8-1 and 9-2, edition 2): a test device sent the frame.
+pub const SIMULATION_BIT: u16 = 0x8000;
+
 const HEADER_LEN: usize = 8;
 
 /// The APPID header and the APDU it frames.
@@ -146,9 +149,15 @@ impl Address {
         }
     }
 
-    /// MACs, tag, EtherType and APPID header (reserved fields zero); the APDU
+    /// MACs, tag, EtherType and APPID header (Reserved 2 zero); the APDU
     /// follows. Call [`Address::check`] first: the values are written as they are.
-    pub fn write_header(&self, w: &mut Writer<'_>, ethertype: u16, apdu_len: usize) -> Result<(), BufferFull> {
+    pub fn write_header(
+        &self,
+        w: &mut Writer<'_>,
+        ethertype: u16,
+        reserved1: u16,
+        apdu_len: usize,
+    ) -> Result<(), BufferFull> {
         w.put(&self.dst_mac)?;
         w.put(&self.src_mac)?;
         if let Some(v) = self.vlan {
@@ -158,7 +167,8 @@ impl Address {
         w.put(&ethertype.to_be_bytes())?;
         w.put(&self.app_id.to_be_bytes())?;
         w.put(&((HEADER_LEN + apdu_len) as u16).to_be_bytes())?;
-        w.put(&[0; 4])
+        w.put(&reserved1.to_be_bytes())?;
+        w.put(&[0; 2])
     }
 }
 

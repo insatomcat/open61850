@@ -27,7 +27,7 @@ pub const TAG_FLOAT: u32 = 0x87;
 pub const TAG_OCTET_STRING: u32 = 0x89;
 pub const TAG_VISIBLE_STRING: u32 = 0x8A;
 pub const TAG_BINARY_TIME: u32 = 0x8C;
-pub const TAG_MMS_STRING: u32 = 0x8F;
+pub const TAG_MMS_STRING: u32 = 0x90;
 pub const TAG_UTC_TIME: u32 = 0x91;
 
 const FLOAT32_FORMAT: u8 = 0x08; // IEEE 754 single: 8 exponent bits

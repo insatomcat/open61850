@@ -222,7 +222,7 @@ def test_sv_optional_fields_round_trip() -> None:
     asdu = sv.SvAsdu(
         sv_id="MU01", dat_set="MU01LD0/LLN0$PhsMeas1", smp_cnt=3999, conf_rev=1, smp_synch=sv.SMP_SYNCH_GLOBAL,
         sample=sv.encode_int32_samples([(0, 0)] * 9), refr_tm=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        smp_rate=4000, smp_mod=0, gm_identity=bytes(range(8)),
+        smp_rate=4000, smp_mod=0, gm_identity=bytes(range(8)), time_quality=0x8A,
     )
     assert sv.decode_sv_pdu(sv.encode_sv_pdu(sv.SvPDU([asdu]))).asdus == [asdu]
 

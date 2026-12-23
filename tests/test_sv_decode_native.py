@@ -31,6 +31,7 @@ def _text(rng: random.Random, n: int) -> str:
 
 def _random_asdu(rng: random.Random) -> sv.SvAsdu:
     maybe = rng.random() < 0.5
+    timed = rng.random() < 0.3
     return sv.SvAsdu(
         sv_id=_text(rng, rng.choice([0, 4, 20, 65, 130])),
         smp_cnt=rng.randint(0, 0xFFFF),
@@ -40,7 +41,8 @@ def _random_asdu(rng: random.Random) -> sv.SvAsdu:
         dat_set=_text(rng, rng.randint(0, 40)) if maybe else None,
         refr_tm=(datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=rng.randint(0, 0xFFFFFFFF),
                                                                        microseconds=rng.randint(0, 999_999))
-                 if rng.random() < 0.3 else None),
+                 if timed else None),
+        time_quality=rng.randint(0, 255) if timed else 0,
         smp_rate=rng.randint(0, 0xFFFF) if maybe else None,
         smp_mod=rng.randint(0, 0xFFFF) if rng.random() < 0.3 else None,
         gm_identity=bytes(rng.getrandbits(8) for _ in range(8)) if rng.random() < 0.3 else None,
@@ -136,7 +138,7 @@ def _mutate(rng: random.Random, data: bytes) -> bytes:
 
 def _python_pdu(pdu: sv.SvPDU) -> tuple:
     return pdu.security, [
-        (a.sv_id, a.dat_set, a.smp_cnt, a.conf_rev, a.refr_tm, a.smp_synch, a.smp_rate, a.sample, a.smp_mod,
+        (a.sv_id, a.dat_set, a.smp_cnt, a.conf_rev, a.refr_tm and (a.refr_tm, a.time_quality), a.smp_synch, a.smp_rate, a.sample, a.smp_mod,
          a.gm_identity)
         for a in pdu.asdus
     ]
@@ -146,8 +148,8 @@ def _native_pdu(pdu: tuple[Optional[bytes], list[dict[str, Any]]]) -> tuple:
     def text(raw: Optional[bytes]) -> Optional[str]:
         return None if raw is None else raw.decode("ascii", errors="replace")
 
-    def time(t: Optional[tuple[int, int, int]]) -> Optional[datetime]:
-        return None if t is None else decode_utc_time(t[0].to_bytes(4, "big") + t[1].to_bytes(3, "big") + bytes([t[2]]))[0]
+    def time(t: Optional[tuple[int, int, int]]) -> Optional[tuple[datetime, int]]:
+        return None if t is None else decode_utc_time(t[0].to_bytes(4, "big") + t[1].to_bytes(3, "big") + bytes([t[2]]))
 
     security, asdus = pdu
     return security, [

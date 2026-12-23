@@ -72,6 +72,8 @@ class SvDecodeError(ber.BerError):
 
 @dataclass
 class SvAsdu:
+    """One ASDU. ``time_quality`` is the TimeQuality octet of ``refr_tm`` (:mod:`open61850.quality`)."""
+
     sv_id: str
     smp_cnt: int
     conf_rev: int
@@ -82,6 +84,7 @@ class SvAsdu:
     smp_rate: Optional[int] = None
     smp_mod: Optional[int] = None
     gm_identity: Optional[bytes] = None
+    time_quality: int = 0
 
 
 @dataclass
@@ -125,17 +128,19 @@ def _decode_asdu(content: bytes) -> SvAsdu:
     for number, name in ((0, "svID"), (2, "smpCnt"), (3, "confRev"), (5, "smpSynch"), (7, "sample")):
         if number not in fields:
             raise SvDecodeError(f"ASDU without {name}")
+    refr_tm, time_quality = decode_utc_time(fields[4]) if 4 in fields else (None, 0)
     return SvAsdu(
         sv_id=fields[0].decode("ascii", errors="replace"),
         dat_set=fields[1].decode("ascii", errors="replace") if 1 in fields else None,
         smp_cnt=_fixed(fields[2], 2, "smpCnt"),
         conf_rev=_fixed(fields[3], 4, "confRev"),
-        refr_tm=decode_utc_time(fields[4])[0] if 4 in fields else None,
+        refr_tm=refr_tm,
         smp_synch=_fixed(fields[5], 1, "smpSynch"),
         smp_rate=_fixed(fields[6], 2, "smpRate") if 6 in fields else None,
         sample=fields[7],
         smp_mod=_fixed(fields[8], 2, "smpMod") if 8 in fields else None,
         gm_identity=fields[9] if 9 in fields else None,
+        time_quality=time_quality,
     )
 
 
@@ -174,7 +179,7 @@ def _encode_asdu(asdu: SvAsdu) -> bytes:
         parts.append(ctx(1, asdu.dat_set.encode("ascii")))
     parts += [ctx(2, asdu.smp_cnt.to_bytes(2, "big")), ctx(3, asdu.conf_rev.to_bytes(4, "big"))]
     if asdu.refr_tm is not None:
-        parts.append(ctx(4, encode_utc_time(asdu.refr_tm)))
+        parts.append(ctx(4, encode_utc_time(asdu.refr_tm, asdu.time_quality)))
     parts.append(ctx(5, asdu.smp_synch.to_bytes(1, "big")))
     if asdu.smp_rate is not None:
         parts.append(ctx(6, asdu.smp_rate.to_bytes(2, "big")))

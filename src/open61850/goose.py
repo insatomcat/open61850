@@ -297,7 +297,7 @@ def encode_goose_frame(
     vlan_id: Optional[int] = None,
     vlan_priority: Optional[int] = None,
 ) -> bytes:
-    """Encode a complete GOOSE Ethernet frame."""
+    """Encode a complete GOOSE Ethernet frame; a simulated message has Reserved1's Simulation bit set too."""
     return ethernet.build_frame(
         dst_mac=dst_mac,
         src_mac=src_mac,
@@ -306,6 +306,7 @@ def encode_goose_frame(
         apdu=encode_goose_pdu(pdu),
         vlan_id=vlan_id,
         vlan_priority=vlan_priority,
+        reserved1=ethernet.SIMULATION_BIT if pdu.simulation else 0,
     )
 
 
