@@ -1,5 +1,134 @@
 # Changelog
 
+## Unreleased
+
+From an audit of the whole code. What a client of the server may notice:
+`ctlModel` read-only, an Oper that must match its SBOw, unknown DatSet
+and EntryID refused, a buffer emptied by a change of its block's
+configuration, 100 connections at most.
+
+Server:
+
+- A client can no longer write `ctlModel`: an object in
+  select-before-operate could be made direct, then operated without a
+  selection. The application still sets it.
+- An Oper that does not repeat the ctlVal, origin, ctlNum, Test and
+  Check of its SBOw is refused (inconsistent-parameters) and ends the
+  selection: a client could select an opening and operate a closing. An
+  Oper, SBOw or Cancel without the structure of the object's type is
+  refused before anything runs.
+- Control checks and handlers run outside the engine's lock: a slow one
+  held up every other object's commands. An object still takes one
+  command at a time; handlers of two objects may now run at once.
+- A report entry larger than the PDU agreed with the client goes in
+  segments (SubSeqNum, MoreSegmentsFollow), and a response larger than
+  it is a confirmed error: both went out whole, and a client that checks
+  its limit dropped the association.
+- Reports: a change of RptID, DatSet, BufTm, TrgOps or IntgPd empties a
+  BRCB's buffer and one of DatSet increments ConfRev (IEC 61850-7-2); a
+  DatSet that does not exist, an EntryID never given and a negative
+  ResvTms are refused; ConfRev is read-only; SqNum starts from 0 at each
+  enabling; a value written again gives a dupd report; a BRCB enabled
+  without ResvTms is free again once disabled. EntryIDs start from the
+  clock: after a restart of the server, the EntryID a client kept named
+  entries it had never received.
+- IntgPd is held to 10 ms at least and the reports' thread gives its
+  lock back between two passes: a client that wrote 1 stopped the
+  server's other work.
+- Values are checked against the type's size and range, from a client
+  (type-inconsistent) and from `IedModel.set` (`TypeError` or
+  `ValueError`): an INT8U of 300 or a text too long was stored, then
+  failed to encode in the thread of whoever read it.
+- SCL: `true` and `1` are the same boolean everywhere; bTypes Octet6,
+  Octet16 and LogOptFlds; `Val` of Timestamp, Octet and Tcmd; `ix` of
+  DAI and SDI; DstAddress, MinTime, MaxTime and FixedOffs of a GoCB,
+  DstAddress, SmpMod and OptFlds of an MSVCB; an Enum wider than an INT8
+  when its ordinals ask for it.
+- `MmsServer(host=...)` takes an IPv6 address (`::` for both), and
+  `max_connections` (100) bounds what it accepts: each connection is two
+  threads. `stop()` then `start()` works, and a port already taken
+  raises before the engines are attached.
+- A COTP connection request with a truncated parameter, or a Data nested
+  without end, no longer raises in the client's thread;
+  `open61850-server` says in a line that a file is not SCL.
+
+Client:
+
+- `discover` raises when the association is lost or a request times out:
+  it returned the part of the model it had. It keeps up to 8 requests in
+  flight, within the association's limit.
+- `MmsClient.connect(keepalive=20.0)`: a server that vanished without
+  closing (host down, cable) is noticed, where a subscription waited for
+  ever. A send that fails ends the association, a connection reset
+  during the association is an `MmsConnectionError`, and a response that
+  does not decode an `MmsProtocolError` (`ValueError` or `IndexError`
+  came out).
+- `rcb`: a block whose RptEna cannot be read is not free (one that does
+  not exist was); `enable` releases the block when a write fails, and
+  asks for the whole buffer when the server refuses the EntryID.
+- `operate`: the wait for the CommandTermination counts from operTm, and
+  ends when the association does.
+- `open61850-mms`: `[IPV6]:PORT` addresses, `operate --originator`, and
+  `subscribe` exits with 1 when the association is lost (it said nothing
+  and exited with 0).
+
+GOOSE and data:
+
+- `GoosePublisher.publish`: each state is sent, with its own stNum and
+  t. Two states published before the thread had run made one, and a trip
+  that dropped out at once was never sent. A value that cannot be
+  encoded raises in `publish`; it ended the thread, and the publisher
+  was silent from then on.
+- A simulated GOOSE has the Simulation bit of its header (Reserved 1, IEC
+  61850-8-1 edition 2) as well as the flag of its PDU, in Python, Rust
+  and C.
+- MMSString is written and read with its tag, [16] (0x90): it was [15].
+- A binary-time is written back as one (`TimestampData.binary`), it
+  became a utc-time; `SvAsdu.time_quality` keeps the TimeQuality of
+  refrTm.
+- Supervision: a simulated stream is followed apart from the real one of
+  the same gocbRef or svID (`"<gocbRef> (simulated)"`), which gave a
+  restart at every message; the last messages of a state that arrive
+  after the next has begun (PRP) are late or duplicate, they were
+  restarts. `BusSupervisor.feed` takes the same time whatever the number
+  of streams (9.9 us a frame with 120 SV streams, 13.5 before).
+  `open61850-supervise --live` prints the kernel's drops after a Ctrl-C
+  too.
+- `examples/goose_trip.py` takes the members' types and initial values
+  from the SCL: it published a BOOLEAN for each, the qualities and
+  structures too.
+
+Sampled Values:
+
+- `Playback.from_sv_frames` puts each sample at its smpCnt: every sample
+  after a loss was played early. A lost one repeats the one before, with
+  the quality invalid.
+- `Publisher.start` can be tried again after a failure (it said "already
+  started"). What no engine can send is refused when it is given: a NaN,
+  a quality or a playback value beyond 32 bits, a rate above 65,536
+  samples/s; in the Python engine it ended the thread.
+- Native engine: `stop()` from another thread while `start()` waits no
+  longer hangs the process, nor does it wait for a start time far ahead;
+  `Receiver.wait` takes an infinite timeout; `PhasorUnit` refuses a
+  capacity too small for its reports, and a CPU number that cannot exist
+  is an error (all three panicked).
+
+Files:
+
+- COMTRADE: a comma or a line break in a name is written as a space (the
+  .cfg did not read back), NaN as the missing value in ASCII, and a
+  record of more than 71 minutes is written in the binary formats when
+  it has a sample rate; a bad sample line is a `ComtradeError`.
+- pcap: a file whose link type carries the FCS length is read, and a
+  truncated packet block is a `PcapError`.
+
+Project:
+
+- CI tests Python 3.10 to 3.14, the workflows name their actions by
+  commit, and `tools/release` waits for the CI of main before it tags
+  (`--no-wait` skips it): 0.9.31 was tagged, then failed.
+- The README says what to know before exposing a server.
+
 ## 0.9.32 (2026-11-29)
 
 - 0.9.31 was tagged but never published: the release workflow's tests

@@ -20,12 +20,17 @@ Codecs, with no I/O:
 With I/O:
 
 - :mod:`open61850.mms`: MMS client over TCP (association, reads, writes,
-  reports, report control blocks, controls).
+  reports, report control blocks, controls, setting groups).
+- :mod:`open61850.server`: MMS server of an SCL file's IED (data, data sets,
+  reports, controls, setting groups).
 - :mod:`open61850.capture`: GOOSE and SV capture on Linux (AF_PACKET ring).
 - :mod:`open61850.pcap`: pcap and pcapng files, read and written.
 - :mod:`open61850.goose_publisher`: GOOSE publication with the 8-1 retransmission scheme.
 - :mod:`open61850.sv_publisher`: Sampled Values publication (streams, waveforms,
-  faults); real-time sending with the ``open61850-rt`` engine (``open61850[rt]``).
+  faults, recordings, phasors given while it runs); real-time sending with the
+  ``open61850-rt`` engine (``open61850[rt]``).
+- :mod:`open61850.sv_receiver`: the samples of a few Sampled Values streams, as
+  fixed-size records (the engine of ``open61850[rt]``, or a Python thread).
 
 The names listed in each module's ``__all__`` (or, for :mod:`open61850.mms`,
 exported by the package) are the public API; anything with a leading
