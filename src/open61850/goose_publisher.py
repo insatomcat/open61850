@@ -32,6 +32,7 @@ the command line, with new values read from standard input.
 from __future__ import annotations
 
 import argparse
+import collections
 import socket
 import sys
 import threading
@@ -93,6 +94,19 @@ def retransmission_intervals(min_time_ms: int, max_time_ms: int) -> Iterator[int
         interval *= 2
 
 
+_Parts = tuple[bytes, bytes, bytes]  # goose._state_parts
+
+
+@dataclass(frozen=True)
+class _State:
+    """A state published: what its first message needs."""
+
+    st_num: int
+    t: datetime
+    values: list[IECData]
+    parts: _Parts
+
+
 class GoosePublisher:
     """Publishes one GOOSE control block from ``iface`` (or through ``send``)."""
 
@@ -100,23 +114,24 @@ class GoosePublisher:
                  send: Optional[Callable[[bytes], object]] = None) -> None:
         self.iface = iface
         self.control = control
-        self._values = list(values)
+        self._values = list(values)  # of the state being sent
+        self._states: collections.deque[_State] = collections.deque()  # published, their first message not sent yet
         self._send = send
         self._sock: Optional[socket.socket] = None
         self._cond = threading.Condition()
         self._thread: Optional[threading.Thread] = None
         self._stopping = False
-        self._changed = False
         self.st_num = 0
         self.sq_num = 0
         self._t = datetime.now(timezone.utc)
         self.frames_sent = 0
         self.send_errors = 0
+        self.last_error: Optional[BaseException] = None  # what the last failed send raised
         # The repetition schedule, shared by the thread and publish(send_now=True).
         self._intervals: Iterator[int] = retransmission_intervals(control.min_time_ms, control.max_time_ms)
         self._due = time.monotonic()
         # The state's fields encoded once for all its repetitions: (stNum, t, values) and the parts.
-        self._parts: Optional[tuple[tuple[int, datetime, int], tuple[bytes, bytes, bytes]]] = None
+        self._parts: Optional[tuple[tuple[int, datetime, int], _Parts]] = None
 
     # --- state -----------------------------------------------------------------
 
@@ -126,29 +141,41 @@ class GoosePublisher:
         A state's fields other than timeAllowedtoLive and sqNum are encoded once, at its first message:
         its repetitions only put those two in (the octets of :func:`goose.encode_goose_frame`).
         """
-        c = self.control
         key = (self.st_num, self._t, id(self._values))
         if self._parts is None or self._parts[0] != key:
-            pdu = goose.GoosePDU(
-                gocb_ref=c.gocb_ref, time_allowed_to_live=0, dat_set=c.dat_set, go_id=c.go_id,
-                timestamp=self._t, st_num=self.st_num, sq_num=0, simulation=c.simulation,
-                conf_rev=c.conf_rev, nds_com=c.nds_com, num_dat_set_entries=len(self._values),
-                all_data=list(self._values), time_quality=c.time_quality,
-            )
-            self._parts = (key, goose._state_parts(pdu))
+            self._parts = (key, self._encode(self.st_num, self._t, self._values))
+        return self._build(self._parts[1], time_allowed_to_live, self.sq_num)
+
+    def _encode(self, st_num: int, t: datetime, values: list[IECData]) -> _Parts:
+        c = self.control
+        return goose._state_parts(goose.GoosePDU(
+            gocb_ref=c.gocb_ref, time_allowed_to_live=0, dat_set=c.dat_set, go_id=c.go_id,
+            timestamp=t, st_num=st_num, sq_num=0, simulation=c.simulation,
+            conf_rev=c.conf_rev, nds_com=c.nds_com, num_dat_set_entries=len(values),
+            all_data=values, time_quality=c.time_quality,
+        ))
+
+    def _build(self, parts: _Parts, time_allowed_to_live: int, sq_num: int) -> bytes:
+        c = self.control
         return ethernet.build_frame(
             dst_mac=c.dst_mac, src_mac=c.src_mac, ethertype=ethernet.ETHERTYPE_GOOSE, app_id=c.app_id,
-            apdu=goose._assemble(self._parts[1], time_allowed_to_live, self.sq_num),
+            apdu=goose._assemble(parts, time_allowed_to_live, sq_num),
             vlan_id=c.vlan_id, vlan_priority=c.vlan_priority,
+            reserved1=ethernet.SIMULATION_BIT if c.simulation else 0,
         )
 
     @property
     def values(self) -> list[IECData]:
+        """The values last published."""
         with self._cond:
-            return list(self._values)
+            return list(self._states[-1].values if self._states else self._values)
 
     def publish(self, values: Sequence[IECData], *, send_now: bool = False) -> None:
         """A new state: sent at once, then repeated fast, then slower.
+
+        States published one after the other are each sent, in order, with their own stNum and t, however little
+        time there is between them; the last one alone is repeated. Values that cannot be encoded raise ValueError or
+        TypeError here, and the state being sent goes on. Before :meth:`start`, the values replace the first state's.
 
         The publisher's thread sends it, when it next runs. With ``send_now``
         (once started) the caller sends the first message itself, before
@@ -159,21 +186,27 @@ class GoosePublisher:
         with self._cond:
             if len(values) != len(self._values):
                 raise ValueError(f"the data set has {len(self._values)} entries, got {len(values)}")
-            self._values = values
-            if send_now and self._send is not None and self._thread is not None:
-                self._changed = False
-                self._new_state()
-                self._intervals = retransmission_intervals(self.control.min_time_ms, self.control.max_time_ms)
-                self._due = time.monotonic()
-                self._send_due()
-            else:
-                self._changed = True
+            state = self._new_state(values)
+            if self._thread is None:
+                self._values = values
+                return
+            self._states.append(state)
+            if send_now:
+                while self._states:  # those the thread has not sent yet go first
+                    self._send_first()
             self._cond.notify()
 
-    def _new_state(self) -> None:
-        self.st_num = 1 if self.st_num == _UINT32_MAX else self.st_num + 1
-        self.sq_num = 0
-        self._t = datetime.now(timezone.utc)
+    def _new_state(self, values: list[IECData]) -> _State:
+        """The state after the last one published, encoded: a value that cannot be is refused here."""
+        st_num = self._states[-1].st_num if self._states else self.st_num
+        st_num = 1 if st_num == _UINT32_MAX else st_num + 1
+        t = datetime.now(timezone.utc)
+        try:
+            parts = self._encode(st_num, t, values)
+        except OverflowError as exc:  # a float beyond a float32
+            raise ValueError(f"cannot encode {values!r}: {exc}") from exc
+        self._build(parts, _UINT32_MAX, _UINT32_MAX)  # its largest frame: the length, the addresses
+        return _State(st_num, t, values, parts)
 
     def _next_sq(self) -> None:
         self.sq_num = 1 if self.sq_num == _UINT32_MAX else self.sq_num + 1
@@ -184,6 +217,7 @@ class GoosePublisher:
         """Send the first state (stNum 1) and keep repeating it from a thread."""
         if self._thread is not None:
             raise RuntimeError("already started")
+        first = self._new_state(self._values)
         if self._send is None:
             sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
             try:
@@ -194,7 +228,7 @@ class GoosePublisher:
             self._sock = sock
             self._send = sock.send
         self._stopping = False
-        self._changed = True  # the first state
+        self._states.append(first)
         self._thread = threading.Thread(target=self._run, name="goose-publisher", daemon=True)
         self._thread.start()
 
@@ -205,6 +239,9 @@ class GoosePublisher:
         if self._thread is not None:
             self._thread.join(timeout=5)
             self._thread = None
+        if self._states:  # published as it stopped: what a later start() sends
+            self._values = self._states[-1].values
+            self._states.clear()
         if self._sock is not None:
             self._sock.close()
             self._sock = None
@@ -216,8 +253,18 @@ class GoosePublisher:
         try:
             self._send(frame)
             self.frames_sent += 1
-        except OSError:
+        except Exception as exc:  # the interface down, or ``send``'s own: the next message may go
             self.send_errors += 1
+            self.last_error = exc
+
+    def _send_first(self) -> None:
+        """The first message of the oldest state published, and its schedule (the condition held)."""
+        state = self._states.popleft()
+        self._values, self._t, self.st_num, self.sq_num = state.values, state.t, state.st_num, 0
+        self._parts = ((state.st_num, state.t, id(state.values)), state.parts)
+        self._intervals = retransmission_intervals(self.control.min_time_ms, self.control.max_time_ms)
+        self._due = time.monotonic()
+        self._send_due()
 
     def _send_due(self) -> None:
         """Send the message now due and schedule the next (the condition held).
@@ -236,16 +283,13 @@ class GoosePublisher:
         self._next_sq()
 
     def _run(self) -> None:
-        c = self.control
         with self._cond:
             while not self._stopping:
-                if self._changed:
-                    self._changed = False
-                    self._new_state()
-                    self._intervals = retransmission_intervals(c.min_time_ms, c.max_time_ms)
-                    self._due = time.monotonic()
+                if self._states:
+                    self._send_first()
+                    continue
                 wait = self._due - time.monotonic()
-                if wait > 0 and not self._changed:
+                if wait > 0:
                     self._cond.wait(wait)
                     continue
                 self._send_due()

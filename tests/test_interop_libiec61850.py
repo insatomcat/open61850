@@ -33,7 +33,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from open61850.data import FloatData
+from open61850.data import BitStringData, BoolData, FloatData
 from open61850.mms import (
     ControlError,
     MmsClient,
@@ -358,7 +358,7 @@ def test_publishing_examples_on_lo() -> None:
 
     with PacketCapture("lo", (0x88B8, 0x88BA), outgoing=False) as cap:
         trip = subprocess.Popen([sys.executable, "examples/goose_trip.py", "lo", f"{SCL_DIR}/simpleIO_direct_control_goose.cid",
-                                 "gcbAnalogValues", "02:00:00:00:00:01", "--after", "0.5"],
+                                 "gcbEvents", "02:00:00:00:00:01", "--after", "0.5"],
                                 env={**os.environ, "PYTHONPATH": "src"}, stdout=subprocess.DEVNULL)
         mu = subprocess.Popen([sys.executable, "examples/merging_unit.py", "lo", "--seconds", "2"],
                               env={**os.environ, "PYTHONPATH": "src"}, stdout=subprocess.DEVNULL)
@@ -373,10 +373,13 @@ def test_publishing_examples_on_lo() -> None:
     sv_ids = set()
     for raw in frames:
         if (g := goose.decode_goose_frame(raw)) is not None:
-            states.setdefault(g[1].st_num, [d.value for d in g[1].all_data])
+            states.setdefault(g[1].st_num, g[1].all_data)
         elif (s := sv.decode_sv_frame(raw)) is not None:
             sv_ids.update(a.sv_id for a in s[1].asdus)
-    assert states[1] == [False] * 4 and states[2] == [True, False, False, False]  # AnalogValues has 4 members
+    # Events3: stVal then q of four SPS
+    good = BitStringData(b"\x00\x00", 3)
+    assert states[1] == [BoolData(False), good] * 4
+    assert states[2] == [BoolData(True), good] + [BoolData(False), good] * 3
     assert sv_ids == {"IED01_MU01_SV1"}
 
 

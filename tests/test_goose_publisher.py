@@ -121,6 +121,64 @@ def test_no_burst_after_the_publisher_stood_still() -> None:
     assert after[1] - after[0] > 0.018  # the next one an interval later (no upper bound: a slow runner is late)
 
 
+def test_every_state_published_is_sent() -> None:
+    """Two publish() before the thread ran made one state: the first (a trip that drops out) was never sent."""
+    recorder = Recorder()
+    with GoosePublisher("unused", CONTROL, [IntData(-1)], send=recorder) as pub:
+        pub.start()
+        for n in range(20):
+            pub.publish([IntData(n)])
+        assert pub.values == [IntData(19)]
+        pub.publish([IntData(20)], send_now=True)  # after those still waiting
+        assert recorder.decoded()[-1][1].all_data == [IntData(20)]
+        time.sleep(0.05)
+    firsts = [m for _t, m in recorder.decoded() if m.sq_num == 0]
+    assert [m.all_data for m in firsts] == [[IntData(n)] for n in range(-1, 21)]
+    assert [m.st_num for m in firsts] == list(range(1, 23))
+    times = [m.timestamp for m in firsts]
+    assert times == sorted(times)
+
+
+def test_a_value_that_cannot_be_encoded_is_refused_by_publish() -> None:
+    """It killed the thread: the publisher went silent, and publish() still succeeded."""
+    recorder = Recorder()
+    with GoosePublisher("unused", CONTROL, [FloatData(0.0)], send=recorder) as pub:
+        pub.start()
+        with pytest.raises(ValueError):
+            pub.publish([FloatData(1e39)])
+        with pytest.raises(TypeError):
+            pub.publish([1.5])  # type: ignore[list-item]
+        with pytest.raises(ValueError):  # no frame holds it
+            pub.publish([VisibleStringData("x" * 70000)])
+        time.sleep(0.05)
+        pub.publish([FloatData(1.5)])
+        time.sleep(0.05)
+    assert [m.all_data for _t, m in recorder.decoded() if m.sq_num == 0] == [[FloatData(0.0)], [FloatData(1.5)]]
+
+
+def test_a_failing_send_is_counted_and_the_publisher_goes_on() -> None:
+    sent = []
+
+    def send(frame: bytes) -> None:
+        sent.append(frame)
+        if len(sent) == 1:
+            raise RuntimeError("no luck")
+
+    with GoosePublisher("unused", CONTROL, [BoolData(False)], send=send) as pub:
+        pub.start()
+        time.sleep(0.1)
+        assert pub.send_errors == 1 and isinstance(pub.last_error, RuntimeError) and pub.frames_sent >= 1
+
+
+def test_a_simulated_message_has_the_simulation_bit_of_its_header() -> None:
+    control = GooseControl(CONTROL.gocb_ref, CONTROL.dat_set, 1, CONTROL.dst_mac, CONTROL.src_mac, simulation=True)
+    pub = GoosePublisher("unused", control, [BoolData(False)], send=lambda _f: None)
+    eth, pdu = goose.decode_goose_frame(pub.frame(123))
+    assert pdu.simulation and eth.reserved1 == 0x8000
+    assert goose.decode_goose_frame(
+        goose.encode_goose_frame(pdu, dst_mac=eth.dst_mac, src_mac=eth.src_mac, app_id=1))[0].reserved1 == 0x8000
+
+
 def test_parse_values() -> None:
     assert parse_values("true, FALSE, 12, -0x10, 0.5, 'a b'") == [
         BoolData(True), BoolData(False), IntData(12), IntData(-16), FloatData(0.5), VisibleStringData("a b"),
