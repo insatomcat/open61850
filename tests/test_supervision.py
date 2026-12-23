@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 import pytest
 from conftest import DATA_DIR
 
-from open61850 import goose, sv
+from open61850 import ethernet, goose, sv
 from open61850.capture import CapturedFrame
 from open61850.data import BoolData, FloatData
 from open61850.supervision import BusSupervisor, EventKind, GooseSupervisor, SvSupervisor, main
@@ -107,11 +107,63 @@ def test_goose_time_allowed_to_live() -> None:
 
 def test_goose_configuration_and_flags() -> None:
     sup = GooseSupervisor()
-    assert _kinds(sup.feed(_goose(1, 0, simulation=True), 0.0)) == [K.NEW_STREAM, K.SIMULATION]
+    assert _kinds(sup.feed(_goose(1, 0), 0.0)) == [K.NEW_STREAM]
     events = sup.feed(_goose(1, 1, conf_rev=2, nds_com=True), 0.1)
-    assert _kinds(events) == [K.CONFIG_CHANGED, K.SIMULATION, K.NDS_COM]
+    assert _kinds(events) == [K.CONFIG_CHANGED, K.NDS_COM]
     assert events[0].detail == "confRev 1 -> 2"
-    assert events[1].detail == "simulation bit cleared"
+
+
+def test_goose_simulated_beside_the_real_one() -> None:
+    """A test set and the device it stands for: two streams. One was seen, restarting at every message."""
+    sup = GooseSupervisor()
+    injected = datetime(2026, 9, 26, tzinfo=timezone.utc)
+    events = []
+    for n in range(5):
+        events += sup.feed(_goose(40, 100 + n), n * 1.0)
+        events += sup.feed(_goose(1, n, True, simulation=True, timestamp=injected), n * 1.0 + 0.5)
+    assert [(e.kind, e.stream) for e in events] == [
+        (K.NEW_STREAM, REF), (K.NEW_STREAM, f"{REF} (simulated)"), (K.SIMULATION, f"{REF} (simulated)")]
+    assert [(s.gocb_ref, s.simulation, s.messages) for s in sup.streams.values()] == [(REF, False, 5), (REF, True, 5)]
+    assert sorted(e.stream for e in sup.check(10.0)) == [REF, f"{REF} (simulated)"]
+
+
+def test_goose_late_copies_of_the_state_before() -> None:
+    """The slower path of a PRP network delivers the end of a state after the next one has begun."""
+    t = [datetime(2026, 9, 25, 0, 0, s, tzinfo=timezone.utc) for s in range(5)]
+    sup = GooseSupervisor()
+    sup.feed(_goose(7, 3, timestamp=t[0]), 0.0)
+    sup.feed(_goose(8, 0, True, timestamp=t[1]), 1.0)
+    assert _kinds(sup.feed(_goose(7, 3, timestamp=t[0]), 1.001)) == [K.DUPLICATE]
+    assert _kinds(sup.feed(_goose(7, 4, timestamp=t[0]), 1.002)) == [K.OUT_OF_ORDER]
+    assert sup.feed(_goose(8, 1, True, timestamp=t[1]), 1.004) == []
+    assert _kinds(sup.feed(_goose(10, 0, timestamp=t[3]), 2.0)) == [K.STATE_CHANGE]
+    assert _kinds(sup.feed(_goose(9, 0, timestamp=t[2]), 2.001)) == [K.OUT_OF_ORDER]  # the one that seemed skipped
+    # Later, or with another t, the same stNum is a restart, followed at once.
+    assert _kinds(sup.feed(_goose(8, 1, True, timestamp=t[1]), 4.0)) == [K.RESTART]
+    assert sup.feed(_goose(8, 2, True, timestamp=t[1]), 4.1) == []
+    assert _kinds(sup.feed(_goose(1, 0, timestamp=t[4]), 4.2)) == [K.RESTART]
+
+
+def test_check_goes_through_the_streams_only_when_one_may_be_silent() -> None:
+    class Counting(dict):
+        scans = 0
+
+        def values(self):
+            Counting.scans += 1
+            return super().values()
+
+    sup, sv_sup = GooseSupervisor(), SvSupervisor(4000)
+    sup.streams, sv_sup.streams = Counting(), Counting()
+    for n in range(1000):
+        now = n * 0.00025
+        sup.feed(_goose(1, n), now)
+        sv_sup.feed(_sv(n), now)
+        assert sup.check(now) == [] and sv_sup.check(now) == []
+    assert Counting.scans <= 4
+    assert _kinds(sup.check(3.0)) == [K.TIMEOUT] and _kinds(sv_sup.check(3.0)) == [K.TIMEOUT]
+    assert sup.check(9.0) == [] and sv_sup.check(9.0) == []
+    sup.feed(_goose(1, 1000), 10.0)
+    assert _kinds(sup.check(12.5)) == [K.TIMEOUT]
 
 
 def test_goose_data_change_without_new_state() -> None:
@@ -223,6 +275,20 @@ def test_sv_synch_config_and_timeout() -> None:
     assert _kinds(sup.check(0.06)) == [K.TIMEOUT]
     assert _kinds(sup.feed(sv.SvPDU([sv.SvAsdu("MU01", 3, 3, 0, b"")]), 0.5)) == [K.RESUMED]
     assert SvSupervisor(timeout=None).check(1e9) == []
+
+
+def test_sv_simulated_beside_the_real_one() -> None:
+    bus = BusSupervisor(sv_supervisor=SvSupervisor(4000))
+    events = []
+    for n in range(10):
+        for count, reserved1 in ((n, 0), (2000 + n, 0x8000)):
+            frame = ethernet.build_frame(dst_mac="01:0c:cd:04:00:01", src_mac="02:00:00:00:00:02",
+                                         ethertype=ethernet.ETHERTYPE_SV, app_id=0x4000,
+                                         apdu=sv.encode_sv_pdu(_sv(count)), reserved1=reserved1)
+            events += bus.feed(CapturedFrame(n * 0.00025, frame, False))
+    assert [(e.kind, e.stream) for e in events] == [
+        (K.NEW_STREAM, "MU01"), (K.NEW_STREAM, "MU01 (simulated)"), (K.SIMULATION, "MU01 (simulated)")]
+    assert "SV MU01 (simulated) APPID 0x4000" in "\n".join(bus.summary())
 
 
 # --- Raw frames, files, command line -------------------------------------------

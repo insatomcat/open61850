@@ -24,11 +24,18 @@ GOOSE (key: gocbRef), IEC 61850-8-1 retransmission scheme:
   is a sqNum that goes back within one stNum with another ``t`` (``t`` is
   the time of the state change, the same in every message of a state) or
   by more than 16: a publisher that restarts before its first state change
-  sends stNum 1 again;
+  sends stNum 1 again. A message of a state just left (its stNum and its
+  ``t``), within a second of the change, is a late copy (PRP, a loop):
+  ``DUPLICATE`` or ``OUT_OF_ORDER``;
 - no message within timeAllowedtoLive is a ``TIMEOUT``, the next message
   ``RESUMED``; confRev, datSet, goID or numDatSetEntries changing is
-  ``CONFIG_CHANGED``; the simulation and ndsCom flags are reported when set
-  and when they change.
+  ``CONFIG_CHANGED``; the ndsCom flag is reported when set and when it
+  changes.
+
+A simulated message (GOOSE's simulation flag, the Simulation bit of an SV
+frame's header) belongs to a stream of its own, named ``<gocbRef or svID>
+(simulated)`` and announced by a ``SIMULATION`` event: a test set beside
+the device it stands for makes two sequences.
 
 Sampled Values (key: svID), per ASDU: smpCnt must count up by one and wrap
 to 0 once per second. The wrap value is the ``sample_rate`` given to the
@@ -51,6 +58,7 @@ import itertools
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Optional, Union
 
 from . import ber, ethernet, goose, sv
@@ -70,6 +78,8 @@ __all__ = [
 
 _UINT32_MAX = 0xFFFFFFFF
 REORDER_WINDOW = 16  # a counter this far back is a late or repeated message, further back a restart
+_LATE_STATE_S = 1.0  # a message of the state before this long after the change is late; a restart takes longer
+_NEVER = float("inf")
 
 
 class EventKind(enum.Enum):
@@ -91,7 +101,7 @@ class EventKind(enum.Enum):
 
 @dataclass(frozen=True)
 class Event:
-    """Something a supervisor noticed on one stream (gocbRef or svID).
+    """Something a supervisor noticed on one stream (gocbRef or svID, `` (simulated)`` after it for a simulated one).
 
     ``missed`` counts the messages (GOOSE), samples (SV) or states (GOOSE
     ``STATE_CHANGE``) that never arrived.
@@ -109,6 +119,10 @@ class Event:
 
 
 _Emit = Callable[..., None]
+
+
+def _name(identifier: str, simulation: bool) -> str:
+    return f"{identifier} (simulated)" if simulation else identifier
 
 
 def _counts() -> Counter[EventKind]:
@@ -143,7 +157,7 @@ def _count(stream: Union[GooseStream, SvStreamState], events: Iterable[Event]) -
 
 @dataclass
 class GooseStream:
-    """What a :class:`GooseSupervisor` knows of one gocbRef."""
+    """What a :class:`GooseSupervisor` knows of one gocbRef, simulated or not."""
 
     gocb_ref: str
     first_seen: float
@@ -156,6 +170,15 @@ class GooseStream:
     timed_out: bool = False
     events: Counter[EventKind] = field(default_factory=_counts)
     recent: deque[int] = field(default_factory=_recent, repr=False)  # counters last accepted
+    simulation: bool = False
+    since: float = 0.0  # when the first message of the current state came
+    # The states before: stNum, t and the counters accepted
+    left: deque[tuple[int, datetime, deque[int]]] = field(default_factory=lambda: deque(maxlen=4), repr=False)
+
+    @property
+    def name(self) -> str:
+        """The stream's name in :attr:`GooseSupervisor.streams` and in events."""
+        return _name(self.gocb_ref, self.simulation)
 
     @property
     def deadline(self) -> float:
@@ -200,15 +223,37 @@ def _compare_goose_config(prev: goose.GoosePDU, pdu: goose.GoosePDU, emit: _Emit
     ]
     if changes:
         emit(EventKind.CONFIG_CHANGED, ", ".join(changes))
-    if pdu.simulation != prev.simulation:
-        emit(EventKind.SIMULATION, "simulation bit " + ("set" if pdu.simulation else "cleared"))
     if pdu.nds_com != prev.nds_com:
         emit(EventKind.NDS_COM, "ndsCom " + ("set" if pdu.nds_com else "cleared"))
 
 
-def _follow_goose(stream: GooseStream, pdu: goose.GoosePDU, emit: _Emit) -> bool:
+def _state_left(stream: GooseStream, pdu: goose.GoosePDU, timestamp: float) -> Optional[deque[int]]:
+    """The counters accepted of the state ``pdu`` is a late message of; None when it is not one."""
+    prev = stream.last
+    if not stream.left or timestamp - stream.since > _LATE_STATE_S or (pdu.st_num, pdu.timestamp) == (
+            prev.st_num, prev.timestamp):
+        return None
+    for st_num, t, recent in stream.left:
+        if (st_num, t) == (pdu.st_num, pdu.timestamp):
+            return recent
+    st_num, t, _recent_ones = stream.left[-1]
+    if st_num < pdu.st_num < prev.st_num and t <= pdu.timestamp <= prev.timestamp:  # a state skipped, arriving late
+        return deque()
+    return None
+
+
+def _follow_goose(stream: GooseStream, pdu: goose.GoosePDU, timestamp: float, emit: _Emit) -> bool:
     """Classify stNum and sqNum against the last accepted message; True if ``pdu`` replaces it."""
     prev = stream.last
+    left = _state_left(stream, pdu, timestamp)
+    if left is not None:
+        what = f"stNum {pdu.st_num} sqNum {pdu.sq_num}"
+        if pdu.sq_num in left:
+            emit(EventKind.DUPLICATE, what)
+        else:
+            left.append(pdu.sq_num)
+            emit(EventKind.OUT_OF_ORDER, f"{what} after stNum {prev.st_num}")
+        return False
     if pdu.st_num == prev.st_num:
         if pdu.sq_num == prev.sq_num or (pdu.sq_num < prev.sq_num and not _sq_next(prev.sq_num, pdu.sq_num)):
             if pdu.timestamp != prev.timestamp or prev.sq_num - pdu.sq_num > REORDER_WINDOW:
@@ -225,7 +270,8 @@ def _follow_goose(stream: GooseStream, pdu: goose.GoosePDU, emit: _Emit) -> bool
         if changed := _changed_entries(prev.all_data, pdu.all_data):
             emit(EventKind.DATA_WITHOUT_STATE_CHANGE, f"stNum {pdu.st_num}, entries {changed}")
         return True
-    stream.recent.clear()  # sqNum starts again
+    stream.left.append((prev.st_num, prev.timestamp, stream.recent))
+    stream.recent, stream.since = _recent(), timestamp  # sqNum starts again
     ahead = _st_ahead(prev.st_num, pdu.st_num)
     if not ahead:
         emit(EventKind.RESTART, f"stNum {prev.st_num} -> {pdu.st_num}")
@@ -239,14 +285,18 @@ def _follow_goose(stream: GooseStream, pdu: goose.GoosePDU, emit: _Emit) -> bool
 
 
 class GooseSupervisor:
-    """Follows every GOOSE control block it is fed; see the module documentation."""
+    """Follows every GOOSE control block it is fed; see the module documentation.
+
+    ``streams``: by gocbRef, ``"<gocbRef> (simulated)"`` for simulated messages.
+    """
 
     def __init__(self) -> None:
         self.streams: dict[str, GooseStream] = {}
+        self._first_deadline = _NEVER  # no stream is silent for too long before
 
     def feed(self, pdu: goose.GoosePDU, timestamp: float, eth: Optional[ethernet.EthernetFrame] = None) -> list[Event]:
         """Account for one message received at ``timestamp`` (seconds); returns what it revealed."""
-        ref = pdu.gocb_ref
+        ref = _name(pdu.gocb_ref, pdu.simulation)
         events: list[Event] = []
 
         def emit(kind: EventKind, detail: str = "", missed: int = 0) -> None:
@@ -255,7 +305,8 @@ class GooseSupervisor:
         stream = self.streams.get(ref)
         accept = True
         if stream is None:
-            stream = self.streams[ref] = GooseStream(ref, timestamp, timestamp, pdu)
+            stream = self.streams[ref] = GooseStream(pdu.gocb_ref, timestamp, timestamp, pdu,
+                                                     simulation=pdu.simulation, since=timestamp)
             emit(EventKind.NEW_STREAM, f"stNum {pdu.st_num} sqNum {pdu.sq_num}, TAL {pdu.time_allowed_to_live} ms")
             if pdu.simulation:
                 emit(EventKind.SIMULATION, "simulation bit set")
@@ -266,7 +317,7 @@ class GooseSupervisor:
                 stream.timed_out = False
                 emit(EventKind.RESUMED, f"after {timestamp - stream.last_seen:.3f} s")
             _compare_goose_config(stream.last, pdu, emit)
-            accept = _follow_goose(stream, pdu, emit)
+            accept = _follow_goose(stream, pdu, timestamp, emit)
         # Once per episode: when the stream starts inconsistent or becomes so.
         if not _consistent(pdu) and (stream.last is pdu or _consistent(stream.last)):
             emit(EventKind.INCONSISTENT, f"numDatSetEntries {pdu.num_dat_set_entries}, {len(pdu.all_data)} values")
@@ -277,19 +328,27 @@ class GooseSupervisor:
             stream.recent.append(pdu.sq_num)
             if eth is not None:
                 stream.app_id, stream.src_mac = eth.app_id, eth.src_mac
+        self._first_deadline = min(self._first_deadline, stream.deadline)
         _count(stream, events)
         return events
 
     def check(self, now: float) -> list[Event]:
         """``TIMEOUT`` for each stream silent for longer than its timeAllowedtoLive (once per silence)."""
+        if now <= self._first_deadline:  # asked at every frame: the streams are gone through when one may be late
+            return []
         events = []
+        self._first_deadline = _NEVER
         for stream in self.streams.values():
-            if not stream.timed_out and now > stream.deadline:
+            if stream.timed_out:
+                continue
+            if now > stream.deadline:
                 stream.timed_out = True
-                event = Event(EventKind.TIMEOUT, stream.gocb_ref, now,
+                event = Event(EventKind.TIMEOUT, stream.name, now,
                               f"nothing for {now - stream.last_seen:.3f} s (TAL {stream.last.time_allowed_to_live} ms)")
                 stream.events[EventKind.TIMEOUT] += 1
                 events.append(event)
+            else:
+                self._first_deadline = min(self._first_deadline, stream.deadline)
         return events
 
 
@@ -301,7 +360,7 @@ _SMP_MOD_PER_SECOND = 1
 
 @dataclass
 class SvStreamState:
-    """What an :class:`SvSupervisor` knows of one svID."""
+    """What an :class:`SvSupervisor` knows of one svID, simulated or not."""
 
     sv_id: str
     first_seen: float
@@ -319,10 +378,19 @@ class SvStreamState:
     timed_out: bool = False
     events: Counter[EventKind] = field(default_factory=_counts)
     recent: deque[int] = field(default_factory=_recent, repr=False)  # counters last accepted
+    simulation: bool = False
+
+    @property
+    def name(self) -> str:
+        """The stream's name in :attr:`SvSupervisor.streams` and in events."""
+        return _name(self.sv_id, self.simulation)
 
 
 class SvSupervisor:
     """Follows every SV stream it is fed; see the module documentation.
+
+    ``streams``: by svID, ``"<svID> (simulated)"`` for the frames whose
+    header (``eth``) has the Simulation bit.
 
     ``sample_rate`` (samples per second, where smpCnt wraps) applies to every
     stream, ``sample_rates`` to some svIDs. ``timeout`` is how long a stream
@@ -335,6 +403,7 @@ class SvSupervisor:
         self.sample_rates = dict(sample_rates or {})
         self.timeout = timeout
         self.streams: dict[str, SvStreamState] = {}
+        self._first_seen_last = _NEVER  # no stream was last seen before
 
     def wrap(self, stream: SvStreamState, asdu: sv.SvAsdu) -> Optional[int]:
         """The value smpCnt wraps at for this stream, if known."""
@@ -353,7 +422,8 @@ class SvSupervisor:
         return events
 
     def _feed_asdu(self, asdu: sv.SvAsdu, timestamp: float, eth: Optional[ethernet.EthernetFrame]) -> list[Event]:
-        key = asdu.sv_id
+        simulation = eth is not None and bool(eth.reserved1 & ethernet.SIMULATION_BIT)
+        key = _name(asdu.sv_id, simulation)
         events: list[Event] = []
 
         def emit(kind: EventKind, detail: str = "", missed: int = 0) -> None:
@@ -363,9 +433,12 @@ class SvSupervisor:
         accept = True
         if stream is None:
             stream = self.streams[key] = SvStreamState(
-                key, timestamp, timestamp, asdu.smp_cnt, asdu.conf_rev, asdu.smp_synch, asdu.dat_set,
+                asdu.sv_id, timestamp, timestamp, asdu.smp_cnt, asdu.conf_rev, asdu.smp_synch, asdu.dat_set,
+                simulation=simulation,
             )
             emit(EventKind.NEW_STREAM, f"smpCnt {asdu.smp_cnt}, confRev {asdu.conf_rev}, smpSynch {asdu.smp_synch}")
+            if simulation:
+                emit(EventKind.SIMULATION, "simulation bit set")
         else:
             if stream.timed_out:
                 stream.timed_out = False
@@ -389,6 +462,7 @@ class SvSupervisor:
             stream.recent.append(asdu.smp_cnt)
             if eth is not None:
                 stream.app_id, stream.src_mac = eth.app_id, eth.src_mac
+        self._first_seen_last = min(self._first_seen_last, timestamp)
         _count(stream, events)
         return events
 
@@ -421,14 +495,19 @@ class SvSupervisor:
 
     def check(self, now: float) -> list[Event]:
         """``TIMEOUT`` for each stream silent for longer than ``timeout`` (once per silence)."""
-        if self.timeout is None:
+        if self.timeout is None or now - self._first_seen_last <= self.timeout:
             return []
         events = []
+        self._first_seen_last = _NEVER
         for stream in self.streams.values():
-            if not stream.timed_out and now - stream.last_seen > self.timeout:
+            if stream.timed_out:
+                continue
+            if now - stream.last_seen > self.timeout:
                 stream.timed_out = True
                 stream.events[EventKind.TIMEOUT] += 1
-                events.append(Event(EventKind.TIMEOUT, stream.sv_id, now, f"nothing for {now - stream.last_seen:.3f} s"))
+                events.append(Event(EventKind.TIMEOUT, stream.name, now, f"nothing for {now - stream.last_seen:.3f} s"))
+            else:
+                self._first_seen_last = min(self._first_seen_last, stream.last_seen)
         return events
 
 
@@ -493,12 +572,12 @@ class BusSupervisor:
         """One line per stream, then the frame counts."""
         lines = []
         for g in self.goose.streams.values():
-            lines.append(f"GOOSE {g.gocb_ref} APPID {_hex(g.app_id)} from {g.src_mac}: {g.messages} messages, "
+            lines.append(f"GOOSE {g.name} APPID {_hex(g.app_id)} from {g.src_mac}: {g.messages} messages, "
                          f"stNum {g.last.st_num}, {g.missed} missed{_event_counts(g.events)}")
         for s in self.sv.streams.values():
             span = s.last_seen - s.first_seen
             rate = f", {(s.samples - 1) / span:.0f} samples/s" if span > 0 and s.samples > 1 else ""
-            lines.append(f"SV {s.sv_id} APPID {_hex(s.app_id)} from {s.src_mac}: {s.samples} samples{rate}, "
+            lines.append(f"SV {s.name} APPID {_hex(s.app_id)} from {s.src_mac}: {s.samples} samples{rate}, "
                          f"{s.missed} missed{_event_counts(s.events)}")
         frames = ", ".join(f"{n} {kind}" for kind, n in sorted(self.frames.items()))
         bad = ", ".join(f"{n} {kind}" for kind, n in sorted(self.malformed.items()))
@@ -554,18 +633,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if len(args.source) != 1:
             parser.error("--live takes one interface")
         end = None if args.duration is None else time.monotonic() + args.duration
-        try:
-            with PacketCapture(args.source[0], outgoing=False) as cap:
+        with PacketCapture(args.source[0], outgoing=False) as cap:
+            try:
                 while end is None or time.monotonic() < end:
                     frame = cap.recv()
                     show(bus.check(time.time()) if frame is None else bus.feed(frame))
-                stats = cap.stats()
-        except KeyboardInterrupt:
-            stats = None
+            except KeyboardInterrupt:
+                pass
+            stats = cap.stats()
         for line in bus.summary():
             print(line)
-        if stats is not None:
-            print(f"kernel: {stats.received} received, {stats.dropped} dropped")
+        print(f"kernel: {stats.received} received, {stats.dropped} dropped")
         return 0
 
     frames = itertools.chain.from_iterable(pcap.read_pcap(path) for path in args.source)
