@@ -113,11 +113,11 @@ def test_read_write_rules(server: MmsServer, model: IedModel) -> None:
         model.set(f"{PROT}/PTRC1.Tr.general[ST]", True)
         results = client.read_many([f"{PROT}/PTRC1.Tr.general[ST]", f"{PROT}/PTRC1$ST$Nope", f"{PROT}/LLN0.Mod.stVal[ST]"])
         assert results[0] == BoolData(True) and isinstance(results[1], DataAccessError) and results[1].code == 10
-        errors = client.write_many([f"{PROT}/LLN0$CF$Mod$ctlModel", f"{PROT}/LLN0$ST$Mod$stVal", f"{PROT}/LLN0$CF$Mod$ctlModel"],
-                                   [IntData(4), IntData(1), BoolData(True)])
+        ang_ref = "IED01MU/IMMXU1$CF$A$angRef"
+        errors = client.write_many([ang_ref, f"{PROT}/LLN0$ST$Mod$stVal", ang_ref], [IntData(4), IntData(1), BoolData(True)])
         assert errors[0] is None
         assert [e.code for e in errors[1:]] == [3, 7]  # access denied (ST), type inconsistent
-        assert client.read(f"{PROT}/LLN0.Mod.ctlModel[CF]") == IntData(4)
+        assert client.read(ang_ref) == IntData(4)
         assert client.get_data_set_members(f"{PROT}/LLN0.DS_TRIP")[1] == ObjectName("IMMXU1$MX$A$phsA", "IED01MU")
         mod = client.get_type(f"{PROT}/LLN0$ST$Mod")
         assert mod == StructureType([("stVal", PrimitiveType("integer", 8)), ("q", PrimitiveType("bit-string", -13))])

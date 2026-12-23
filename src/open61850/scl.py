@@ -17,7 +17,7 @@ returns, so the two can be compared (:func:`open61850.mms.model.compare`).
         print(block.domain, block.instances())
     for gcb in ied.goose_controls:
         print(gcb.gocb_ref, gcb.address)       # IED01LD0/LLN0$GO$gcb1 GseAddress(mac=..., app_id=...)
-    model = ied_model(ieds_root, ied.name)    # or load_model("station.scd", "IED01")
+    model = load_model("station.scd", "IED01")   # what the IED's server should expose
 
 Addresses follow IEC 61850-6: APPID in hexadecimal, VLAN-ID in
 hexadecimal, MinTime and MaxTime in milliseconds.
@@ -243,6 +243,12 @@ def _children(element: ET.Element, name: str) -> list[ET.Element]:
     return [c for c in element if _local(c.tag) == name]
 
 
+def _flag(element: ET.Element, name: str, default: bool = False) -> bool:
+    """An xs:boolean attribute: ``true`` or ``1``."""
+    text = element.get(name)
+    return default if text is None else text.strip() in ("true", "1")
+
+
 def _ln_name(ln: ET.Element) -> str:
     if _local(ln.tag) == "LN0":
         return "LLN0"
@@ -297,9 +303,12 @@ def load_ieds(source: Union[str, Path]) -> list[SclIed]:
     return _ieds(_root(source))
 
 
-def _ieds(root: ET.Element) -> list[SclIed]:
+def _addresses(root: ET.Element) -> tuple[dict[str, list[str]], dict[tuple[str, str, str], GseAddress],
+                                          dict[tuple[str, str, str], GseAddress]]:
+    """The Communication section: the IP addresses of each IED, the GSE and the SMV addresses by (iedName, ldInst,
+    cbName)."""
     addresses: dict[str, list[str]] = {}
-    gse: dict[tuple[str, str, str], GseAddress] = {}  # (iedName, ldInst, cbName)
+    gse: dict[tuple[str, str, str], GseAddress] = {}
     smv: dict[tuple[str, str, str], GseAddress] = {}
     for element in root.iter():
         if _local(element.tag) != "ConnectedAP":
@@ -314,7 +323,11 @@ def _ieds(root: ET.Element) -> list[SclIed]:
             elif kind in ("GSE", "SMV"):
                 key = (ied_name, child.get("ldInst", ""), child.get("cbName", ""))
                 (gse if kind == "GSE" else smv)[key] = _gse_address(child)
+    return addresses, gse, smv
 
+
+def _ieds(root: ET.Element) -> list[SclIed]:
+    addresses, gse, smv = _addresses(root)
     ieds: list[SclIed] = []
     for ied_el in _children(root, "IED"):
         ied = SclIed(
@@ -354,7 +367,7 @@ def _ieds(root: ET.Element) -> list[SclIed]:
                         ied.name, inst, domain, sc.get("name", ""), sc.get("datSet") or None,
                         int(sc.get("confRev", "0")), sc.get("smvID", ""),
                         int(sc.get("smpRate", "0")) or None, sc.get("smpMod", "SmpPerPeriod"),
-                        int(sc.get("nofASDU", "1")), sc.get("multicast", "true") == "true",
+                        int(sc.get("nofASDU", "1")), _flag(sc, "multicast", True),
                         smv.get((ied.name, inst, sc.get("name", ""))),
                     ))
                 for rc in _children(ln, "ReportControl"):
@@ -365,9 +378,9 @@ def _ieds(root: ET.Element) -> list[SclIed]:
                         ld_inst=inst,
                         ln=_ln_name(ln),
                         name=rc.get("name", ""),
-                        buffered=rc.get("buffered", "false") == "true",
+                        buffered=_flag(rc, "buffered"),
                         max_instances=max(1, max_instances),
-                        indexed=rc.get("indexed", "true") == "true",
+                        indexed=_flag(rc, "indexed", True),
                         dat_set=rc.get("datSet") or None,
                         domain_name=ied.ld_names.get(inst),
                     ))
@@ -457,16 +470,16 @@ def ied_model(root: ET.Element, ied_name: Optional[str] = None) -> ServerModel:
             node = LogicalNode(domain, _ln_name(ln))
             node.items = _ordered(templates.ln_items(ln.get("lnType")))
             for rc in _children(ln, "ReportControl"):
-                fc = "BR" if rc.get("buffered", "false") == "true" else "RP"
+                fc = "BR" if _flag(rc, "buffered") else "RP"
                 enabled = _children(rc, "RptEnabled")
                 count = max(1, int(enabled[0].get("max", "1"))) if enabled else 1
-                names = [rc.get("name", "")] if rc.get("indexed", "true") != "true" else [
+                names = [rc.get("name", "")] if not _flag(rc, "indexed", True) else [
                     f"{rc.get('name', '')}{i:02d}" for i in range(1, count + 1)]
                 node.items += [fc] + [f"{fc}${n}" for n in names]
             for kind, fc in (("GSEControl", "GO"), ("LogControl", "LG")):
                 node.items += [f"{fc}${c.get('name', '')}" for c in _children(ln, kind)]
             for sc in _children(ln, "SampledValueControl"):
-                node.items.append(f"{'MS' if sc.get('multicast', 'true') == 'true' else 'US'}${sc.get('name', '')}")
+                node.items.append(f"{'MS' if _flag(sc, 'multicast', True) else 'US'}${sc.get('name', '')}")
             if _children(ln, "SettingControl"):
                 node.items.append("SP$SGCB")
             node.items = list(dict.fromkeys(i for item in node.items for i in _with_fc_level(item)))

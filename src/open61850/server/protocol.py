@@ -63,6 +63,7 @@ __all__ = [
 ]
 
 _CR, _CC = 0xE0, 0xD0
+_MIN_TPDU_SIZE_CODE = 0x07  # 128 octets, the smallest a class 0 connection may agree on (X.224)
 _ACSE_ABSTRACT_SYNTAX = (2, 2, 1, 0, 1)
 
 # ServiceSupportOptions bits of what the server answers (ISO 9506-2).
@@ -98,8 +99,10 @@ def accept_cotp(sock: socket.socket, max_tpdu_size_code: int = 0x0B) -> IsoConne
     while offset + 2 <= len(cr):
         code, length = cr[offset], cr[offset + 1]
         value = cr[offset + 2 : offset + 2 + length]
+        if len(value) != length:
+            raise TransportError(f"COTP CR parameter 0x{code:02X} truncated")
         if code == 0xC0 and length == 1:
-            size_code = min(value[0], max_tpdu_size_code)
+            size_code = min(max(value[0], _MIN_TPDU_SIZE_CODE), max_tpdu_size_code)
         elif code in (0xC1, 0xC2):
             tsaps += bytes([code, length]) + value
         offset += 2 + length

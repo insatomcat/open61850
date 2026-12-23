@@ -22,9 +22,12 @@ before that time stops it: nothing is executed, no termination follows, and
 the object takes commands again.
 
 A selection belongs to its client and lapses after sboTimeout (``CF``,
-30 s by default). A refused command gets a LastApplError informationReport,
-then the negative write response; a failed execution in enhanced security
-a negative CommandTermination (LastApplError and Oper).
+30 s by default). After an SBOw, an Oper with another ctlVal, origin,
+ctlNum, Test or Check than the selection's is refused
+(inconsistent-parameters) and ends the selection. A refused command gets a
+LastApplError informationReport, then the negative write response; a failed
+execution in enhanced security a negative CommandTermination (LastApplError
+and Oper).
 
 What a command does is up to a handler (:meth:`ControlEngine.set_handler`):
 it receives a :class:`Command` and returns None (done) or an AddCause. The
@@ -42,6 +45,16 @@ refuses other commands (command-already-in-execution) until the
 application calls :meth:`ControlEngine.finish`, which sends the
 CommandTermination in enhanced security, negative with an AddCause.
 
+Checks and handlers run on the thread of the client that sent the command
+(a timer's for a time-activated one), outside the engine's lock: a slow
+one holds up its own object and client, and those of two objects may run
+at the same time. An object takes one command at a time, from its check to
+its end.
+
+A client may not write ``ctlModel``, which would let it out of the
+selection the object asks for; the application changes it with
+:meth:`~.model.IedModel.set`.
+
 An object whose type has IEC 61850-7-3 edition 2.1's ``opRcvd``, ``opOk``
 and ``tOpOk`` (FC OR) shows the command: ``opRcvd`` TRUE from an accepted
 Oper, ``opOk`` TRUE and ``tOpOk`` its time once the handler has given the
@@ -53,12 +66,13 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional, Union
 
 from ..data import (
+    ArrayData,
     BitStringData,
     BoolData,
     IECData,
@@ -72,7 +86,14 @@ from ..data import (
 from ..mms.pdu import ObjectName
 from ..mms.types import PrimitiveType
 from . import protocol
-from .model import ACCESS_OBJECT_ACCESS_DENIED, ACCESS_OBJECT_NON_EXISTENT, ACCESS_TYPE_INCONSISTENT, IedModel, to_data
+from .model import (
+    ACCESS_OBJECT_ACCESS_DENIED,
+    ACCESS_OBJECT_NON_EXISTENT,
+    ACCESS_TYPE_INCONSISTENT,
+    IedModel,
+    Node,
+    _fits,
+)
 
 __all__ = [
     "ADD_CAUSE_UNKNOWN",
@@ -154,6 +175,7 @@ ControlCheck = Callable[[Command], Optional[int]]  # None: accepted; an int: the
 class _Selection:
     client: object
     until: float
+    command: Optional[Command] = None  # the SBOw's, which the Oper must repeat
 
 
 @dataclass
@@ -164,6 +186,8 @@ class _Execution:
     oper: IECData
     enhanced: bool
     waiting: bool = False  # a time-activated command before its operTm: a Cancel stops it
+    checking: bool = False  # its check is at work: the object is taken, nothing is executed yet
+    running: bool = False  # its handler is at work
     timer: Optional[threading.Timer] = None
 
 
@@ -196,7 +220,8 @@ class ControlEngine:
     def executing(self, reference: str) -> bool:
         """Whether a command on the object is in execution (its handler returned :data:`IN_EXECUTION`)."""
         with self._lock:
-            return _key(reference) in self._executions
+            execution = self._executions.get(_key(reference))
+            return execution is not None and not execution.checking
 
     def finish(self, reference: str, cause: Optional[int] = None) -> bool:
         """End the command in execution on an object: done (None) or failed (an AddCause).
@@ -205,9 +230,10 @@ class ControlEngine:
         False when no command was in execution.
         """
         with self._lock:
-            execution = self._executions.pop(_key(reference), None)
-        if execution is None:
-            return False
+            execution = self._executions.get(_key(reference))
+            if execution is None or execution.checking:
+                return False
+            del self._executions[_key(reference)]
         self._ended(execution.command)
         if execution.enhanced and execution.client is not None:
             self._send_termination(execution.client, execution.name, execution.command, execution.oper, cause)
@@ -255,6 +281,8 @@ class ControlEngine:
 
     def _on_write(self, connection: object, name: ObjectName, value: IECData) -> Optional[Union[int, bool]]:
         parts = name.item.split("$")
+        if len(parts) >= 2 and parts[1] == "CF":
+            return ACCESS_OBJECT_ACCESS_DENIED if self._changes_ctl_model(name, value) else None
         if len(parts) < 3 or parts[1] != "CO":
             return None
         if len(parts) != 4 or parts[3] not in ("Oper", "SBOw", "Cancel"):
@@ -262,7 +290,7 @@ class ControlEngine:
         node = self.model.node(name)
         if node is None:
             return ACCESS_OBJECT_NON_EXISTENT
-        if not isinstance(value, StructureData) or len(value.members) != len(node.children):
+        if not isinstance(value, StructureData) or not _shaped(node, value):
             return ACCESS_TYPE_INCONSISTENT
         domain, service = name.domain or "", parts[3]
         key = (domain, "$".join(parts[:3]))
@@ -295,43 +323,67 @@ class ControlEngine:
                 holder = self._selected_by(key)
                 if holder is not None and holder is not connection:
                     return self._refuse(connection, name, command, ADD_CAUSE_OBJECT_ALREADY_SELECTED)
-                cause = self._check(key, command)
-                if cause is not None:
-                    return self._refuse(connection, name, command, cause)
-                self._selections[key] = _Selection(connection, time.monotonic() + self._sbo_timeout(domain, parts[0], parts[2]))
-                node.assign(value)
-                return True
-            # Oper
-            if model in (SBO_NORMAL, SBO_ENHANCED) and self._selected_by(key) is not connection:
-                return self._refuse(connection, name, command, ADD_CAUSE_OBJECT_NOT_SELECTED)
+            else:  # Oper
+                selection = self._selections.get(key) if model in (SBO_NORMAL, SBO_ENHANCED) else None
+                if model in (SBO_NORMAL, SBO_ENHANCED) and self._selected_by(key) is not connection:
+                    return self._refuse(connection, name, command, ADD_CAUSE_OBJECT_NOT_SELECTED)
+                if selection is not None and selection.command is not None and not _same(selection.command, command):
+                    del self._selections[key]
+                    return self._refuse(connection, name, command, ADD_CAUSE_INCONSISTENT_PARAMETERS)
             if not self._fits_value(domain, key[1], command.ctl_val):
                 return self._refuse(connection, name, command, ADD_CAUSE_INCONSISTENT_PARAMETERS)
-            cause = self._check(key, command)
+            if key in self._executions:
+                return self._refuse(connection, name, command, ADD_CAUSE_COMMAND_IN_EXECUTION)
+            enhanced = model in (DIRECT_ENHANCED, SBO_ENHANCED)
+            # The object is taken from here on: the check and the handler run without the lock.
+            execution = self._executions[key] = _Execution(connection, name, command, value, enhanced, checking=True)
+        cause = self._check(key, command)
+        with self._lock:
             if cause is not None:
+                self._drop(key, execution)
                 return self._refuse(connection, name, command, cause)
+            if service == "SBOw":
+                self._drop(key, execution)
+                if execution.client is None:
+                    return ACCESS_OBJECT_ACCESS_DENIED  # the client has gone meanwhile
+                until = time.monotonic() + self._sbo_timeout(domain, parts[0], parts[2])
+                self._selections[key] = _Selection(connection, until, command)
+                node.assign(value)
+                return True
             node.assign(value)
             self._selections.pop(key, None)
-            self._flag(command, "opRcvd", True)
             delay = _delay(fields.get("operTm"))
-            enhanced = model in (DIRECT_ENHANCED, SBO_ENHANCED)
-            if delay > 0 or enhanced:  # accepted now, executed later: the object is taken from now on
-                self._executions[key] = _Execution(connection, name, command, value, enhanced, waiting=delay > 0)
-            if delay > 0:  # time-activated: accepted now, executed at operTm
-                timed = self._executions[key]
-                if model in (DIRECT_NORMAL, SBO_NORMAL):
-                    self._arm(key, timed, delay, lambda: self._run(connection, name, command, value, False))
-                else:
-                    connection.after_response.append(  # type: ignore[attr-defined]
-                        lambda: self._arm(key, timed, delay, lambda: self._terminate(connection, name, command, value)))
-                return True
-            if model in (DIRECT_NORMAL, SBO_NORMAL):
-                cause = self._run(connection, name, command, value, False)
-                if cause is not None and cause != IN_EXECUTION:
-                    return self._refuse(connection, name, command, cause)
-                return True
-            # enhanced security: positive response now, execution and termination after it
-            connection.after_response.append(lambda: self._terminate(connection, name, command, value))  # type: ignore[attr-defined]
+            execution.waiting, execution.checking = delay > 0, False
+        self._flag(command, "opRcvd", True)
+        if delay > 0:  # time-activated: accepted now, executed at operTm
+            if not enhanced:
+                self._arm(key, execution, delay, lambda: self._run(key, execution))
+            else:
+                connection.after_response.append(  # type: ignore[attr-defined]
+                    lambda: self._arm(key, execution, delay, lambda: self._terminate(connection, name, command, value)))
             return True
+        if not enhanced:
+            cause = self._run(key, execution)
+            if cause is not None and cause != IN_EXECUTION:
+                return self._refuse(connection, name, command, cause)
+            return True
+        # enhanced security: positive response now, execution and termination after it
+        connection.after_response.append(lambda: self._terminate(connection, name, command, value))  # type: ignore[attr-defined]
+        return True
+
+    def _drop(self, key: tuple[str, str], execution: _Execution) -> bool:
+        """End an execution, under the lock; False when it already has."""
+        if self._executions.get(key) is not execution:
+            return False
+        del self._executions[key]
+        return True
+
+    def _changes_ctl_model(self, name: ObjectName, value: IECData) -> bool:
+        """Whether a write under CF would change a ctlModel (alone or in a structure)."""
+        node = self.model.node(name)
+        if node is None or not _fits(node.mms_type, value):
+            return False  # refused by the model
+        return any(leaf.name == "ctlModel" and leaf.value != new for leaf, new in _leaf_values(node, value))
 
     def _arm(self, key: tuple[str, str], execution: _Execution, delay: float, action: Callable[[], object]) -> None:
         """Run ``action`` at operTm, unless a Cancel came first."""
@@ -350,15 +402,9 @@ class ControlEngine:
         node = self.model.node(ObjectName(f"{item}$Oper$ctlVal", domain))
         if node is None or not isinstance(node.mms_type, PrimitiveType):
             return True
-        try:
-            to_data(node.mms_type, ctl_val)
-        except TypeError:
-            return False
-        return type(ctl_val) is type(node.data())
+        return type(ctl_val) is type(node.data()) and _fits(node.mms_type, ctl_val)
 
     def _check(self, key: tuple[str, str], command: Command) -> Optional[int]:
-        if key in self._executions:
-            return ADD_CAUSE_COMMAND_IN_EXECUTION
         check = self.checks.get(key)
         if check is None:
             return None
@@ -376,22 +422,23 @@ class ControlEngine:
         except Exception:
             return ADD_CAUSE_UNKNOWN
 
-    def _run(self, connection: object, name: ObjectName, command: Command, oper: IECData,
-             enhanced: bool) -> Optional[int]:
-        """Execute; a handler's IN_EXECUTION leaves the object in execution, the command done for now."""
+    def _run(self, key: tuple[str, str], execution: _Execution) -> Optional[int]:
+        """Execute; a handler's IN_EXECUTION leaves the object in execution, the command done for now (it is
+        already over when :meth:`finish` came before the handler returned)."""
+        command = execution.command
         with self._lock:
-            key = (command.domain, command.object_item)
-            current = self._executions.get(key)
-            if current is not None and current.command is not command:
-                return ADD_CAUSE_COMMAND_IN_EXECUTION
-            cause = self._execute(command)
+            if self._executions.get(key) is not execution or execution.running:
+                return IN_EXECUTION  # ended, or cancelled
+            execution.running = True
+        cause = self._execute(command)
+        with self._lock:
+            execution.running = False
+            if self._executions.get(key) is not execution:
+                return IN_EXECUTION  # finish() ended it, and sent its termination
             if cause in (None, IN_EXECUTION) and not command.test:  # the order given
                 self._flag(command, "opOk", True, stamp=True)
-            if cause == IN_EXECUTION:
-                self._executions[key] = _Execution(current.client if current is not None else connection, name,
-                                                   command, oper, enhanced)
-            else:
-                self._executions.pop(key, None)
+            if cause != IN_EXECUTION:
+                del self._executions[key]
                 self._ended(command)
             return cause
 
@@ -409,11 +456,12 @@ class ControlEngine:
         self._flag(command, "opRcvd", False)
 
     def _terminate(self, connection: object, name: ObjectName, command: Command, oper: IECData) -> None:
+        key = (command.domain, command.object_item)
         with self._lock:
-            current = self._executions.get((command.domain, command.object_item))
+            current = self._executions.get(key)
             if current is None or current.command is not command:
                 return  # ended before it ran: finish() already sent its termination
-        cause = self._run(connection, name, command, oper, True)
+        cause = self._run(key, current)
         if cause != IN_EXECUTION:
             self._send_termination(connection, name, command, oper, cause)
 
@@ -472,6 +520,31 @@ class ControlEngine:
         for reference, new in changes:
             self.model.set(reference, new)
         return None
+
+
+def _same(selected: Command, command: Command) -> bool:
+    """Whether an Oper repeats its SBOw: ctlVal, origin, ctlNum, Test and Check (T and operTm may differ)."""
+    return all(getattr(selected, f) == getattr(command, f)
+               for f in ("ctl_val", "origin", "ctl_num", "test", "interlock_check", "synchro_check"))
+
+
+def _shaped(node: Node, value: IECData) -> bool:
+    """Whether the members of an SBOw, Oper or Cancel are what the object's type says, but for sizes and ranges;
+    ctlVal is left to the check that names it (inconsistent-parameters)."""
+    if not isinstance(value, StructureData) or len(value.members) != len(node.children):
+        return False
+    return all((name == "ctlVal" and not child.children) or _fits(child.mms_type, member, sizes=False)
+               for (name, child), member in zip(node.children.items(), value.members))
+
+
+def _leaf_values(node: Node, value: IECData) -> Iterator[tuple[Node, IECData]]:
+    """Each leaf under ``node`` with its place in ``value``, which fits it."""
+    if not node.children:
+        yield node, value
+    elif isinstance(value, (StructureData, ArrayData)):
+        members = value.members if isinstance(value, StructureData) else value.elements
+        for child, member in zip(node.children.values(), members):
+            yield from _leaf_values(child, member)
 
 
 def _key(reference: str) -> tuple[str, str]:

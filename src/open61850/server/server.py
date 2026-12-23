@@ -34,8 +34,6 @@ import bisect
 import collections
 import errno
 import socket
-import struct
-import sys
 import threading
 import time
 from collections.abc import Callable
@@ -46,7 +44,7 @@ from ..data import IECData
 from ..mms import pdu
 from ..mms.errors import MmsProtocolError
 from ..mms.pdu import ObjectName
-from ..mms.transport import IsoConnection, TransportError
+from ..mms.transport import IsoConnection, TransportError, watch_peer
 from . import protocol
 from .control import ControlEngine
 from .model import IedModel
@@ -58,6 +56,7 @@ __all__ = ["MmsServer", "ServerConnection", "ERROR_DEFINITION", "ERROR_ACCESS"]
 # MMS error classes and codes used in confirmed-ErrorPDUs
 ERROR_DEFINITION = 2  # object-undefined = 1
 ERROR_ACCESS = 7  # object-non-existent = 2
+ERROR_SERVICE = 4  # other = 0: a response larger than the PDU agreed
 _OBJECT_UNDEFINED = 1
 _ENVELOPE = 1024  # session and presentation octets around an MMS PDU, with room to spare
 _BEFORE_ASSOCIATION = 1 << 16  # the largest TSDU before the association (a request is a few hundred octets)
@@ -86,7 +85,9 @@ class ServerConnection:
 
     @property
     def address(self) -> str:
-        return str(self.peer[0]) if self.peer else ""
+        """The client's address; an IPv4 one as such on a server that listens on IPv6 (``::ffff:192.0.2.1``)."""
+        address = str(self.peer[0]) if self.peer else ""
+        return address[7:] if address.startswith("::ffff:") and "." in address else address
 
     def send(self, mms_pdu: bytes) -> None:
         """Queue a PDU for the writer thread; never waits for the peer."""
@@ -183,9 +184,11 @@ class ServerConnection:
         assert isinstance(request, protocol.ConfirmedRequest)
         try:
             response = self._service(request)
-        except (MmsProtocolError, ber.BerError, KeyError, ValueError, IndexError):
+        except (MmsProtocolError, ber.BerError, KeyError, ValueError, IndexError, OverflowError, RecursionError):
             response = protocol.reject(request.invoke_id, reason=1, code=5)  # invalid-argument
             self.after_response.clear()
+        if len(response) > self.pdu_size:  # as libiec61850 answers: the client reads less at a time
+            response = protocol.confirmed_error(request.invoke_id, ERROR_SERVICE, 0)
         self.send(response)
         actions, self.after_response = self.after_response, []
         for action in actions:
@@ -208,6 +211,8 @@ class ServerConnection:
                     break
                 page.append(name)
             more = start + len(page) < len(names)
+            if more and not page:  # no room for one name: an empty page would be asked for again, for ever
+                return protocol.confirmed_error(invoke, ERROR_SERVICE, 0)
             return protocol.confirmed_response(invoke, service, protocol.get_name_list_response(page, more))
         if service == 2:  # identify
             return protocol.confirmed_response(invoke, service, protocol.identify_response(
@@ -269,6 +274,26 @@ class ServerConnection:
         return self.server.model.write(name, value)
 
 
+def _listen(host: str, port: int) -> socket.socket:
+    """A listening socket on an IPv4 or IPv6 address, or on the first one a name gives."""
+    family, kind, proto, _name, address = socket.getaddrinfo(
+        host or None, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)[0]
+    sock = socket.socket(family, kind, proto)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6 and address[0] == "::":
+            try:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except OSError:
+                pass  # IPv6 alone
+        sock.bind(address)
+        sock.listen(16)
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
 class MmsServer:
     """Serves ``model`` on ``host``:``port`` (port 0 picks a free one; see :attr:`port`).
 
@@ -279,7 +304,15 @@ class MmsServer:
     ``keepalive`` (seconds, None for the system's TCP defaults) drop clients
     that stop reading or vanish (module notes). ``association_timeout``
     (seconds, None for none) drops a connection that has not completed COTP
-    and the association by then.
+    and the association by then. A connection beyond ``max_connections``
+    (None for no bound) is closed as soon as it is accepted.
+
+    ``host`` is an IPv4 or IPv6 address, or a name; ``::`` takes both where
+    the system lets it. There is no authentication and no encryption: who
+    reaches the port reads, writes and commands.
+
+    :meth:`stop` then :meth:`start` serves again, with the report buffers
+    and reservations as they were.
     """
 
     def __init__(self, model: IedModel, host: str = "0.0.0.0", port: int = 102, *, vendor: str = "open61850",
@@ -288,8 +321,11 @@ class MmsServer:
                  setting_groups: bool = True, report_buffer_bytes: int = BUFFER_BYTES,
                  report_memory: Optional[int] = None, send_timeout: float = 10.0,
                  send_queue_bytes: int = 16 << 20, keepalive: Optional[float] = 20.0,
-                 association_timeout: Optional[float] = 10.0) -> None:
+                 association_timeout: Optional[float] = 10.0, max_connections: Optional[int] = 100) -> None:
         self.model = model
+        self.max_connections = max_connections
+        self._serving = 0  # connections accepted and not closed yet, associated or not
+        self._gone = threading.Condition()
         self.association_timeout = association_timeout
         self.report_buffer_bytes = report_buffer_bytes
         self.report_memory = report_memory
@@ -329,16 +365,19 @@ class MmsServer:
         return []
 
     def start(self) -> None:
-        if self.reports_enabled and self.reports is None:
-            self.reports = ReportEngine(self)
+        if self._sock is not None:
+            raise RuntimeError("already started")
+        # First: an address in use leaves nothing behind.
+        sock = _listen(self.host, self.port)
+        if self.reports_enabled:
+            if self.reports is None:
+                self.reports = ReportEngine(self)
+            else:
+                self.reports.start()
         if self.controls_enabled and self.controls is None:
             self.controls = ControlEngine(self)
         if self.setting_groups_enabled and self.setting_groups is None and self.model.setting_groups:
             self.setting_groups = SettingGroupEngine(self)
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((self.host, self.port))
-        sock.listen(16)
         self.port = sock.getsockname()[1]
         self._sock = sock
         self._thread = threading.Thread(target=self._accept_loop, args=(sock,), name="mms-server", daemon=True)
@@ -353,12 +392,26 @@ class MmsServer:
                     return  # closed by stop()
                 time.sleep(0.1)  # EMFILE, ENOBUFS, ECONNABORTED...: the next connection may well be accepted
                 continue
+            with self._gone:
+                if self.max_connections is not None and self._serving >= self.max_connections:
+                    client.close()
+                    continue
+                self._serving += 1
             threading.Thread(target=self._serve, args=(client, peer), name=f"mms-{peer[0]}", daemon=True).start()
 
     def _serve(self, client: socket.socket, peer: tuple) -> None:
         try:
+            self._serve_client(client, peer)
+        finally:
+            with self._gone:
+                self._serving -= 1
+                self._gone.notify_all()
+
+    def _serve_client(self, client: socket.socket, peer: tuple) -> None:
+        try:
             client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            self._watch(client)
+            # One that trickles is caught by the age of the PDU it carries (ServerConnection.send).
+            watch_peer(client, send_timeout=self.send_timeout, keepalive=self.keepalive)
             client.settimeout(self.association_timeout)  # back to blocking once associated
             iso = protocol.accept_cotp(client)
             iso.max_tsdu = _BEFORE_ASSOCIATION
@@ -368,34 +421,16 @@ class MmsServer:
         connection = ServerConnection(self, iso, peer)
         with self._lock:
             self.connections.append(connection)
+        if self._sock is None:  # stop() closed the others meanwhile
+            connection.close()
         connection.serve()
 
-    def _watch(self, client: socket.socket) -> None:
-        """Bound blocking sends and notice a peer that went away without closing."""
-        # SO_SNDTIMEO keeps the socket blocking for recv() and makes a send() without progress fail;
-        # one that trickles is caught by the age of the PDU it carries (ServerConnection.send).
-        if sys.platform == "win32":  # a DWORD of milliseconds
-            client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, max(1, int(self.send_timeout * 1000)))
-        else:  # a struct timeval
-            seconds = int(self.send_timeout)
-            client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO,
-                              struct.pack("ll", seconds, int((self.send_timeout - seconds) * 1e6)))
-        if self.keepalive is None:
-            return
-        client.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        # Probes after keepalive/2 of silence, 5 of them keepalive/10 apart.
-        for option, value in (("TCP_KEEPIDLE", self.keepalive / 2), ("TCP_KEEPALIVE", self.keepalive / 2),
-                              ("TCP_KEEPINTVL", self.keepalive / 10), ("TCP_KEEPCNT", 5),
-                              ("TCP_USER_TIMEOUT", self.keepalive * 1000)):  # unacknowledged data, in ms
-            if hasattr(socket, option):
-                client.setsockopt(socket.IPPROTO_TCP, getattr(socket, option), max(1, int(value)))
-
     def _forget(self, connection: ServerConnection) -> None:
-        with self._lock:
-            if connection in self.connections:
-                self.connections.remove(connection)
         for hook in list(self.close_hooks):
             hook(connection)
+        with self._lock:  # last: stop() waits for it, then stops what the hooks work with
+            if connection in self.connections:
+                self.connections.remove(connection)
 
     def broadcast(self, mms_pdu: bytes, to: Optional[ServerConnection] = None) -> None:
         """Send an unconfirmed PDU to one connection, or to every one."""
@@ -421,6 +456,8 @@ class MmsServer:
             self._thread.join(timeout=5)
             self._thread = None
         if self.reports is not None:
+            with self._gone:  # the clients' blocks are disabled as their connections end
+                self._gone.wait_for(lambda: not self.connections, timeout=2)
             self.reports.stop()
 
     def __enter__(self) -> MmsServer:

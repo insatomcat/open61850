@@ -122,3 +122,12 @@ def test_ied_must_be_named_when_several() -> None:
     with pytest.raises(scl.SclError, match="several"):
         scl.load_model(SCD)
     assert list(scl.load_model(SCD, "IED01_B").logical_devices) == ["IED01_BLD0"]
+
+
+def test_booleans_written_with_digits(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """xs:boolean is "true" or "1": a BRCB with buffered="1" was taken for a URCB."""
+    text = SCD.read_text()
+    assert 'buffered="true"' in text
+    path = tmp_path / "digits.scd"
+    path.write_text(text.replace('="true"', '="1"').replace('="false"', '="0"'))
+    assert [i.report_controls for i in scl.load_ieds(path)] == [i.report_controls for i in scl.load_ieds(SCD)]

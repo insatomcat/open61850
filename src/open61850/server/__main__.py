@@ -27,6 +27,7 @@ from collections.abc import Sequence
 from typing import Any, Optional
 
 from ..mms.types import PrimitiveType
+from ..scl import SclError
 from .model import IedModel
 from .server import MmsServer
 
@@ -69,9 +70,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--duration", type=float, help="stop after this many seconds")
     args = parser.parse_args(argv)
 
-    model = IedModel.from_scl(args.scl, args.ied)
-    server = MmsServer(model, args.host, args.port)
-    server.start()
+    try:
+        model = IedModel.from_scl(args.scl, args.ied)
+        server = MmsServer(model, args.host, args.port)
+        server.start()
+    except (SclError, OSError) as exc:  # not SCL, no such IED; the port in use or reserved
+        print(f"open61850-server: {exc}", file=sys.stderr)
+        return 1
     devices = ", ".join(model.logical_devices)
     print(f"open61850-server: {model.ied_name} ({devices}) on {args.host}:{server.port}", file=sys.stderr, flush=True)
     stop = threading.Event()

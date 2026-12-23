@@ -26,7 +26,11 @@ holds the active group's values, FC SE the edited group's; the server's
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import math
+import re
+import struct
 import threading
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator
@@ -36,6 +40,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from ..data import (
+    TAG_BINARY_TIME,
     ArrayData,
     BitStringData,
     BoolData,
@@ -53,7 +58,7 @@ from ..data import (
 from ..mms.pdu import ObjectName
 from ..mms.reference import Name, Reference, to_object_name
 from ..mms.types import ArrayType, MmsType, PrimitiveType, StructureType
-from ..scl import SclError, _children, _ln_name, _local, _root
+from ..scl import GseAddress, SclError, _addresses, _children, _flag, _ln_name, _local, _root
 
 __all__ = [
     "ACCESS_OBJECT_ACCESS_DENIED",
@@ -94,11 +99,17 @@ _BTYPES: dict[str, tuple[str, Optional[int]]] = {
     "VisString65": ("visible-string", -65), "VisString129": ("visible-string", -129),
     "VisString255": ("visible-string", -255), "ObjRef": ("visible-string", -129), "Currency": ("visible-string", -3),
     "Octet64": ("octet-string", -64), "OctetString": ("octet-string", -64), "EntryID": ("octet-string", 8),
+    "Octet6": ("octet-string", 6), "Octet16": ("octet-string", 16),
     "Unicode255": ("mms-string", -255),
     "TrgOps": ("bit-string", 6), "OptFlds": ("bit-string", 10), "SvOptFlds": ("bit-string", 5),
+    "LogOptFlds": ("bit-string", 1),
     "PhyComAddr": ("octet-string", 6),
 }
-_DBPOS = {"intermediate-state": 0, "off": 1, "on": 2, "bad-state": 3}
+# The names of the coded enumerations (IEC 61850-7-3), Dbpos and Tcmd
+_CODED = {"intermediate-state": 0, "off": 1, "on": 2, "bad-state": 3, "stop": 0, "lower": 1, "higher": 2, "reserved": 3}
+_FLOAT32_MAX = struct.unpack(">f", b"\x7f\x7f\xff\xff")[0]
+_UTC_TIME_END = 1 << 32  # s from 1970: a UtcTime counts them on 32 bits
+_BINARY_TIME_DAYS = 1 << 16  # days from 1984, a binary-time's
 
 
 def _prim(kind: str, size: Optional[int] = None) -> PrimitiveType:
@@ -154,6 +165,8 @@ def to_data(mms_type: MmsType, value: Any) -> IECData:
     """A Python value (bool, int, float, str, bytes, datetime) as the Data of ``mms_type``."""
     if isinstance(value, (BoolData, IntData, UIntData, FloatData, BitStringData, OctetStringData,
                           VisibleStringData, MmsStringData, TimestampData, StructureData, ArrayData, RawData)):
+        if isinstance(value, TimestampData) and isinstance(mms_type, PrimitiveType) and mms_type.kind == "binary-time":
+            return TimestampData(value.value, binary=True)
         return value
     if not isinstance(mms_type, PrimitiveType):
         raise TypeError(f"give a StructureData or ArrayData for a {type(mms_type).__name__}")
@@ -167,7 +180,7 @@ def to_data(mms_type: MmsType, value: Any) -> IECData:
     if kind == "float":
         return FloatData(float(value), double=mms_type.size == 64)
     if kind in ("utc-time", "binary-time") and isinstance(value, datetime):
-        return TimestampData(value)
+        return TimestampData(value, binary=kind == "binary-time")
     if kind == "octet-string":
         return OctetStringData(bytes(value))
     if kind == "mms-string":
@@ -176,23 +189,53 @@ def to_data(mms_type: MmsType, value: Any) -> IECData:
         return VisibleStringData(str(value))
     if kind == "bit-string" and isinstance(value, int):
         bits = abs(mms_type.size or 0)
+        if not 0 <= value < 1 << bits:
+            raise ValueError(f"{value} does not fit {bits} bits")
         length = (bits + 7) // 8
         unused = length * 8 - bits
         return BitStringData((value << unused).to_bytes(length, "big"), unused)
     raise TypeError(f"cannot make a {kind} of {value!r}")
 
 
-def _fits(mms_type: MmsType, value: IECData) -> bool:
+def _encodable(value: IECData) -> bool:
+    """Whether a primitive value can be sent: every read of the model encodes the values it keeps."""
+    if isinstance(value, FloatData):
+        return value.double or not math.isfinite(value.value) or abs(value.value) <= _FLOAT32_MAX
+    if isinstance(value, BitStringData):
+        return 0 <= value.unused_bits <= (7 if value.value else 0)
+    if isinstance(value, TimestampData):
+        when = value.value if value.value.tzinfo is not None else value.value.replace(tzinfo=timezone.utc)
+        if value.binary:
+            return 0 <= (when - datetime(1984, 1, 1, tzinfo=timezone.utc)).days < _BINARY_TIME_DAYS
+        return 0 <= (when - datetime(1970, 1, 1, tzinfo=timezone.utc)).total_seconds() < _UTC_TIME_END
+    if isinstance(value, RawData):
+        return value.tag == TAG_BINARY_TIME and len(value.value) in (4, 6)
+    return True
+
+
+def _fits(mms_type: MmsType, value: IECData, *, sizes: bool = True) -> bool:
+    """Whether ``value`` can be an attribute's of ``mms_type``: its kind and what it holds, and its size
+    (``sizes``: the range of an integer, the length of a string)."""
     if isinstance(mms_type, StructureType):
         return (isinstance(value, StructureData) and len(value.members) == len(mms_type.components)
-                and all(_fits(t, v) for (_n, t), v in zip(mms_type.components, value.members)))
+                and all(_fits(t, v, sizes=sizes) for (_n, t), v in zip(mms_type.components, value.members)))
     if isinstance(mms_type, ArrayType):
         return (isinstance(value, ArrayData) and len(value.elements) == mms_type.count
-                and all(_fits(mms_type.element, v) for v in value.elements))
+                and all(_fits(mms_type.element, v, sizes=sizes) for v in value.elements))
     assert isinstance(mms_type, PrimitiveType)
-    if not isinstance(value, _KIND_CLASSES.get(mms_type.kind, ())):
+    if not isinstance(value, _KIND_CLASSES.get(mms_type.kind, ())) or not _encodable(value):
+        return False
+    if mms_type.kind == "unsigned" and isinstance(value, (UIntData, IntData)) and value.value < 0:
         return False
     size = mms_type.size
+    if not sizes:
+        return True
+    if isinstance(value, TimestampData) and value.binary != (mms_type.kind == "binary-time"):
+        return False
+    if isinstance(value, (UIntData, IntData)) and size is not None:
+        if mms_type.kind == "unsigned":
+            return value.value < 1 << size
+        return -(1 << (size - 1)) <= value.value < 1 << (size - 1)
     if mms_type.kind == "bit-string" and size is not None and isinstance(value, BitStringData):
         bits = len(value.value) * 8 - value.unused_bits
         return bits == size if size > 0 else bits <= -size
@@ -243,15 +286,18 @@ class Node:
         for child in self.children.values():
             yield from child.leaves()
 
-    def assign(self, value: IECData) -> list[Node]:
-        """Set the value (the whole subtree for a structure); the leaves that changed."""
+    def assign(self, value: IECData, updated: Optional[list[Node]] = None) -> list[Node]:
+        """Set the value (the whole subtree for a structure); the leaves that changed. ``updated`` gets the leaves
+        with a dupd trigger written with the value they had."""
         if self.children:
             members = value.elements if isinstance(value, ArrayData) else value.members  # type: ignore[union-attr]
             changed: list[Node] = []
             for child, member in zip(self.children.values(), members):
-                changed += child.assign(member)
+                changed += child.assign(member, updated)
             return changed
         if self.value == value:
+            if updated is not None and "dupd" in self.triggers:
+                updated.append(self)
             return []
         self.value = value
         return [self]
@@ -274,6 +320,8 @@ def _build(name: str, mms_type: MmsType, parent: Optional[Node], fc: Optional[st
 
 
 ChangeListener = Callable[[list[Node]], None]
+# The leaves that changed, and those with a dupd trigger written with the value they had
+UpdateListener = Callable[[list[Node], list[Node]], None]
 
 
 @dataclass
@@ -302,6 +350,7 @@ class IedModel:
         self.setting_groups: dict[str, SettingGroups] = {}  # domain -> its groups, when LLN0 has a SettingControl
         self.lock = threading.RLock()
         self._listeners: list[ChangeListener] = []
+        self._update_listeners: list[UpdateListener] = []
         self._batches = threading.local()  # this thread's changes held back by batch()
 
     # --- navigation ------------------------------------------------------------
@@ -352,7 +401,11 @@ class IedModel:
             return node.data()
 
     def set(self, name: Name, value: Any, *, notify: bool = True) -> None:
-        """Change a value from the application (any FC); the listeners are told."""
+        """Change a value from the application (any FC); the listeners are told.
+
+        A value the attribute cannot hold is refused with a TypeError: another type, an integer out of its range, a
+        string too long, a time a UtcTime cannot write (before 1970 or after 2106).
+        """
         with self.lock:
             node = self.node(name)
             if node is None:
@@ -360,9 +413,10 @@ class IedModel:
             data = to_data(node.mms_type, value)
             if not _fits(node.mms_type, data):
                 raise TypeError(f"{data!r} does not fit {name} ({node.mms_type})")
-            changed = node.assign(data)
-        if notify and changed:
-            self._notify(changed)
+            updated: list[Node] = []
+            changed = node.assign(data, updated)
+        if notify and (changed or updated):
+            self._notify(changed, updated)
 
     def write(self, name: ObjectName, value: IECData) -> Optional[int]:
         """A client's write: None when done, else a DataAccessError code."""
@@ -374,9 +428,10 @@ class IedModel:
                 return ACCESS_OBJECT_ACCESS_DENIED
             if not _fits(node.mms_type, value):
                 return ACCESS_TYPE_INCONSISTENT
-            changed = node.assign(value)
-        if changed:
-            self._notify(changed)
+            updated: list[Node] = []
+            changed = node.assign(value, updated)
+        if changed or updated:
+            self._notify(changed, updated)
         return None
 
     def add_listener(self, listener: ChangeListener) -> None:
@@ -384,6 +439,14 @@ class IedModel:
 
     def remove_listener(self, listener: ChangeListener) -> None:
         self._listeners.remove(listener)
+
+    def add_update_listener(self, listener: UpdateListener) -> None:
+        """A listener told of the leaves that changed and, apart, of those with a dupd trigger written with the
+        value they had (a data-update report is due for both)."""
+        self._update_listeners.append(listener)
+
+    def remove_update_listener(self, listener: UpdateListener) -> None:
+        self._update_listeners.remove(listener)
 
     @contextlib.contextmanager
     def batch(self) -> Iterator[None]:
@@ -394,21 +457,25 @@ class IedModel:
         if held is not None:
             yield
             return
-        self._batches.held = []
+        self._batches.held = ([], [])
         try:
             yield
         finally:
-            changed, self._batches.held = self._batches.held, None
-            if changed:
-                self._notify(changed, now=True)
+            (changed, updated), self._batches.held = self._batches.held, None
+            if changed or updated:
+                self._notify(changed, updated)
 
-    def _notify(self, changed: list[Node], *, now: bool = False) -> None:
+    def _notify(self, changed: list[Node], updated: list[Node]) -> None:
         held = getattr(self._batches, "held", None)
-        if held is not None and not now:
-            held.extend(changed)
+        if held is not None:
+            held[0].extend(changed)
+            held[1].extend(updated)
             return
-        for listener in list(self._listeners):
-            listener(changed)
+        for update_listener in list(self._update_listeners):
+            update_listener(changed, updated)
+        if changed:
+            for listener in list(self._listeners):
+                listener(changed)
 
     # --- building ----------------------------------------------------------------
 
@@ -439,6 +506,9 @@ def _ms_type_for(bda: ET.Element, templates: _SclBuilder, seen: frozenset[str]) 
                                           for b in _children(da_type, "BDA")])
     elif btype in _BTYPES:
         kind, size = _BTYPES[btype]
+        if btype == "Enum":  # Integer8, wider when an ordinal needs it
+            ordinals = templates.enums.get(bda.get("type", ""), {}).values()
+            size = next((bits for bits in (8, 16, 32) if all(-(1 << (bits - 1)) <= o < 1 << (bits - 1) for o in ordinals)), 64)
         element = _prim(kind, size)
     else:
         raise SclError(f"unsupported bType {btype!r}")
@@ -472,20 +542,22 @@ _SGCB: _Layout = [("NumOfSG", _prim("unsigned", 8)), ("ActSG", _prim("unsigned",
 # The order of the functional constraints in a logical node, as libiec61850 builds it
 # (IEC 61850-8-1 leaves it open); control blocks sit among them.
 FC_ORDER = ["MX", "ST", "CO", "CF", "DC", "SP", "SG", "RP", "LG", "BR", "GO", "SV", "SE", "MS", "US", "EX", "SR", "OR", "BL"]
+# SmvOpts in the order of the MSVCB's OptFlds (IEC 61850-9-2), as libiec61850 sets them
+_SMV_OPTS = ["refreshTime", "sampleSynchronized", "sampleRate", "dataSet", "security"]
+_SMP_MODS = {"SmpPerPeriod": 0, "SmpPerSec": 1, "SecPerSmp": 2}
 _OPT_FIELDS = ["seqNum", "timeStamp", "reasonCode", "dataSet", "dataRef", "bufOvfl", "entryID", "configRef", "segmentation"]
 _TRG_OPS = ["dchg", "qchg", "dupd", "period", "gi"]
 
 
 # SCL defaults (IEC 61850-6 Ed2 schema, as libiec61850 reads it): gi and bufOvfl are true when absent.
-_FLAG_DEFAULTS = {"gi": "true", "bufOvfl": "true"}
+_FLAG_DEFAULTS = {"gi", "bufOvfl"}
 
 
 def _flags(element: Optional[ET.Element], names: list[str], size: int, first_reserved: bool) -> BitStringData:
     bits = [False] * size
     offset = 1 if first_reserved else 0
     for i, name in enumerate(names):
-        default = _FLAG_DEFAULTS.get(name, "false") if element is not None else "false"
-        if element is not None and element.get(name, default) == "true" and i + offset < size:
+        if element is not None and _flag(element, name, name in _FLAG_DEFAULTS) and i + offset < size:
             bits[i + offset] = True
     raw = bytearray((size + 7) // 8)
     for i, bit in enumerate(bits):
@@ -494,9 +566,27 @@ def _flags(element: Optional[ET.Element], names: list[str], size: int, first_res
     return BitStringData(bytes(raw), len(raw) * 8 - size)
 
 
+def _date_time(text: str) -> datetime:
+    """An xs:dateTime, UTC when it names no zone."""
+    value = datetime.fromisoformat(re.sub(r"(\.\d{1,6})\d*", lambda m: m.group(1).ljust(7, "0"),
+                                          text.replace("Z", "+00:00").replace(",", ".")))
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def _dst_address(address: GseAddress) -> StructureData:
+    """DstAddress of a GoCB or MSVCB (IEC 61850-8-1's PhyComAddr)."""
+    mac = bytes.fromhex((address.mac or "").replace(":", ""))
+    return StructureData([OctetStringData(mac if len(mac) == 6 else bytes(6)),
+                          UIntData(address.vlan_priority if address.vlan_priority is not None else 4),
+                          UIntData(address.vlan_id or 0), UIntData(address.app_id or 0)])
+
+
 class _SclBuilder:
     def __init__(self, root: ET.Element) -> None:
         self.root = root
+        self.ied_name = ""
+        self.ld_inst = ""  # of the logical device being built
+        _ips, self.gse, self.smv = _addresses(root)
         self.owner = False  # RCBs carry Owner (Services/ReportSettings owner="true", edition 2)
         self.resv_tms = True  # BRCBs carry ResvTms (edition 2)
         self.edition2 = True  # edition 1 spells TimeofEntry
@@ -528,8 +618,12 @@ class _SclBuilder:
                 return to_data(mms_type, int(text))
             if kind == "float":
                 return to_data(mms_type, float(text))
-            if kind == "bit-string" and text in _DBPOS:
-                return to_data(mms_type, _DBPOS[text])
+            if kind == "bit-string" and text in _CODED:
+                return to_data(mms_type, _CODED[text])
+            if kind == "utc-time" and text:
+                return TimestampData(_date_time(text))
+            if kind == "octet-string":
+                return OctetStringData(base64.b64decode(text, validate=True))
             if kind in ("visible-string", "mms-string"):
                 return to_data(mms_type, text)
         except ValueError:
@@ -604,7 +698,7 @@ class _SclBuilder:
                 self._set_val(target, child)
                 if child.get("bType") == "Struct":
                     self._bda_defaults(target, child.get("type", ""))
-                target_triggers = frozenset(t for t in ("dchg", "qchg", "dupd") if child.get(t) == "true")
+                target_triggers = frozenset(t for t in ("dchg", "qchg", "dupd") if _flag(child, t))
                 for leaf in target.leaves():
                     leaf.triggers = target_triggers
 
@@ -673,6 +767,8 @@ class _SclBuilder:
             else:
                 targets = [node.child(name)]
             for target in targets:
+                if target is not None and child.get("ix") is not None:
+                    target = target.child(child.get("ix", "")) if isinstance(target.mms_type, ArrayType) else None
                 if target is None:
                     continue
                 if kind == "DAI":
@@ -684,11 +780,11 @@ class _SclBuilder:
                         ) -> dict[str, list[tuple[str, list[tuple[str, MmsType]], dict[str, IECData]]]]:
         out: dict[str, list[tuple[str, list[tuple[str, MmsType]], dict[str, IECData]]]] = {}
         for rc in _children(ln, "ReportControl"):
-            buffered = rc.get("buffered", "false") == "true"
+            buffered = _flag(rc, "buffered")
             fc = "BR" if buffered else "RP"
             enabled = _children(rc, "RptEnabled")
             count = max(1, int(enabled[0].get("max", "1"))) if enabled else 1
-            indexed = rc.get("indexed", "true") == "true"
+            indexed = _flag(rc, "indexed", True)
             names = [f"{rc.get('name', '')}{i:02d}" for i in range(1, count + 1)] if indexed else [rc.get("name", "")]
             opt = _children(rc, "OptFields")
             trg = _children(rc, "TrgOps")
@@ -709,14 +805,25 @@ class _SclBuilder:
         for gc in _children(ln, "GSEControl"):
             values = {"GoID": VisibleStringData(gc.get("appID", "")),
                       "DatSet": VisibleStringData(f"{domain}/{ln_name}${gc.get('datSet')}" if gc.get("datSet") else ""),
-                      "ConfRev": UIntData(int(gc.get("confRev", "0")))}
+                      "ConfRev": UIntData(int(gc.get("confRev", "0"))),
+                      "FixedOffs": BoolData(_flag(gc, "fixedOffs"))}
+            address = self.gse.get((self.ied_name, self.ld_inst, gc.get("name", "")))
+            if address is not None:
+                values["DstAddress"] = _dst_address(address)
+                values["MinTime"] = UIntData(address.min_time_ms or 0)
+                values["MaxTime"] = UIntData(address.max_time_ms or 0)
             out.setdefault("GO", []).append((gc.get("name", ""), _GOCB, values))
         for sc in _children(ln, "SampledValueControl"):
             values = {"MsvID": VisibleStringData(sc.get("smvID", "")),
                       "DatSet": VisibleStringData(f"{domain}/{ln_name}${sc.get('datSet')}" if sc.get("datSet") else ""),
                       "ConfRev": UIntData(int(sc.get("confRev", "0"))),
-                      "SmpRate": UIntData(int(sc.get("smpRate", "0")))}
-            fc = "MS" if sc.get("multicast", "true") == "true" else "US"
+                      "SmpRate": UIntData(int(sc.get("smpRate", "0"))),
+                      "SmpMod": IntData(_SMP_MODS.get(sc.get("smpMod", "SmpPerPeriod"), 0)),
+                      "OptFlds": _flags(next(iter(_children(sc, "SmvOpts")), None), _SMV_OPTS, 5, False)}
+            address = self.smv.get((self.ied_name, self.ld_inst, sc.get("name", "")))
+            if address is not None:
+                values["DstAddress"] = _dst_address(address)
+            fc = "MS" if _flag(sc, "multicast", True) else "US"
             out.setdefault(fc, []).append((sc.get("name", ""), _MSVCB, values))
         for setting in _children(ln, "SettingControl")[:1]:
             count = max(1, int(setting.get("numOfSGs", "1")))
@@ -755,11 +862,11 @@ class _SclBuilder:
         ied = next((i for i in ieds if ied_name is None or i.get("name") == ied_name), None)
         if ied is None or (ied_name is None and len(ieds) != 1):
             raise SclError(f"no IED {ied_name!r} in the SCL" if ied_name else "several IEDs: name one")
-        name = ied.get("name", "")
+        name = self.ied_name = ied.get("name", "")
         edition2 = self.edition2 = self.root.get("version", "") >= "2007"
         settings = [e for e in ied.iter() if _local(e.tag) == "ReportSettings"]
-        self.owner = edition2 and bool(settings) and settings[0].get("owner", "false") == "true"
-        self.resv_tms = edition2 or (bool(settings) and settings[0].get("resvTms", "false") == "true")
+        self.owner = edition2 and bool(settings) and _flag(settings[0], "owner")
+        self.resv_tms = edition2 or (bool(settings) and _flag(settings[0], "resvTms"))
         if brcb_resv_tms is not None:
             self.resv_tms = brcb_resv_tms
         model = IedModel(name)
@@ -770,7 +877,8 @@ class _SclBuilder:
         for ld in ied.iter():
             if _local(ld.tag) != "LDevice":
                 continue
-            domain = domains[ld.get("inst", "")]
+            self.ld_inst = ld.get("inst", "")
+            domain = domains[self.ld_inst]
             lns = model.logical_devices[domain] = {}
             for ln in ld:
                 if _local(ln.tag) not in ("LN0", "LN"):
