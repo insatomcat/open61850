@@ -347,10 +347,15 @@ class _Watch:
             self.cond.wait_for(lambda: bool(self.errors), timeout=grace)
             return self.errors[-1] if self.errors else None
 
-    def termination(self, timeout: float) -> Optional[list[Optional[LastApplError]]]:
+    def termination(self, timeout: float, client: MmsClient) -> Optional[list[Optional[LastApplError]]]:
+        """The CommandTerminations received, None after ``timeout`` or once the association is gone."""
+        deadline = time.monotonic() + timeout
         with self.cond:
-            if not self.cond.wait_for(lambda: bool(self.terminations), timeout=timeout):
-                return None
+            while not self.terminations:
+                left = deadline - time.monotonic()
+                if left <= 0 or not client.is_connected:
+                    return None
+                self.cond.wait(min(left, 0.5))
             return list(self.terminations)
 
 
@@ -380,7 +385,9 @@ def operate(
 
     ``ctl_model`` is read from ``X$CF$Pos$ctlModel`` when not given;
     ``ctl_num`` is :func:`next_ctl_num` when not given;
-    ``oper_tm`` makes a time-activated command (an Oper with operTm). Raises
+    ``oper_tm`` makes a time-activated command (an Oper with operTm): in
+    enhanced security the call returns once it is executed, and
+    ``termination_timeout`` counts from that time. Raises
     :class:`ControlError` when the server refuses the command or reports a
     negative CommandTermination, or when no termination arrives in time.
     """
@@ -426,9 +433,16 @@ def operate(
 
         terminated = False
         if ctl_model in (CTL_MODEL_DIRECT_ENHANCED, CTL_MODEL_SBO_ENHANCED):
-            terminations = watch.termination(termination_timeout)
+            wait = 0.0
+            if oper_tm is not None:
+                when = oper_tm if oper_tm.tzinfo is not None else oper_tm.replace(tzinfo=timezone.utc)
+                wait = max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+            terminations = watch.termination(wait + termination_timeout, client)
+            if terminations is None and not client.is_connected:
+                raise ControlError("termination", "the association was lost before the CommandTermination")
             if terminations is None:
-                raise ControlError("termination", f"no CommandTermination within {termination_timeout:g} s")
+                raise ControlError("termination", f"no CommandTermination within {termination_timeout:g} s"
+                                   + (" of operTm" if wait else ""))
             if terminations[0] is not None:
                 raise ControlError("termination", "negative CommandTermination", terminations[0])
             terminated = True

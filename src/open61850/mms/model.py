@@ -24,11 +24,12 @@ without I/O.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, TypeVar
 
-from .errors import MmsError
+from .errors import DataAccessError, MmsProtocolError, MmsReject, ServiceError
 from .pdu import OBJECT_CLASS_DOMAIN, OBJECT_CLASS_NAMED_VARIABLE, OBJECT_CLASS_NAMED_VARIABLE_LIST, ObjectName
 from .reference import CONTROL_BLOCK_FCS, Reference
 from .types import ArrayType, MmsType, StructureType
@@ -184,27 +185,58 @@ def logical_device_from_names(domain: str, names: Iterable[str], data_sets: Iter
     return device
 
 
+_REFUSED = (ServiceError, MmsReject, DataAccessError)  # the server answered, without what was asked
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+_DISCOVER_IN_FLIGHT = 8  # requests discover() keeps in flight at most
+
+
+def _together(client: MmsClient, work: Callable[[_K], _V], items: Sequence[_K]) -> list[_V]:
+    """``work`` on each item, as many at a time as the server takes requests in flight; the first error is raised."""
+    association = getattr(client, "association", None)
+    agreed = association.max_outstanding_calling if association is not None else 1
+    workers = min(max(1, agreed), _DISCOVER_IN_FLIGHT, len(items))
+    if workers <= 1:
+        return [work(item) for item in items]
+    with ThreadPoolExecutor(workers, thread_name_prefix="mms-discover") as pool:
+        futures = [pool.submit(work, item) for item in items]
+        try:
+            return [f.result() for f in futures]
+        except BaseException:
+            for f in futures:
+                f.cancel()
+            raise
+
+
 def discover(client: MmsClient, domains: Optional[Iterable[str]] = None, *, types: bool = False) -> ServerModel:
     """Read the model of the server (or of some logical devices).
 
     Two GetNameList series per logical device (variables and data sets),
     plus one GetVariableAccessAttributes per logical node with ``types``.
-    A logical node whose type the server refuses keeps ``type = None``.
+    They are sent several at a time, up to what the association allows. A
+    logical node whose type the server refuses keeps ``type = None``; a lost
+    association or a request without an answer is raised, so that a model
+    returned is a whole one.
     """
-    model = ServerModel()
-    for domain in list(domains) if domains is not None else client.get_name_list(OBJECT_CLASS_DOMAIN):
+    listed = list(domains) if domains is not None else client.get_name_list(OBJECT_CLASS_DOMAIN)
+
+    def device(domain: str) -> LogicalDevice:
         names = client.get_name_list(OBJECT_CLASS_NAMED_VARIABLE, domain)
         try:
             data_sets = client.get_name_list(OBJECT_CLASS_NAMED_VARIABLE_LIST, domain)
-        except MmsError:
+        except _REFUSED:  # a server without data sets
             data_sets = []
-        device = model.logical_devices[domain] = logical_device_from_names(domain, names, data_sets)
-        if types:
-            for node in device.logical_nodes.values():
-                try:
-                    node.type = client.get_type(ObjectName(node.name, domain))
-                except MmsError:
-                    node.type = None
+        return logical_device_from_names(domain, names, data_sets)
+
+    def read_type(node: LogicalNode) -> None:
+        try:
+            node.type = client.get_type(ObjectName(node.name, node.ld))
+        except _REFUSED + (MmsProtocolError,):
+            node.type = None
+
+    model = ServerModel(dict(zip(listed, _together(client, device, listed))))
+    if types:
+        _together(client, read_type, list(model.logical_nodes()))
     return model
 
 

@@ -22,7 +22,8 @@ SCL file (the only one, or ``--ied``), and exits with 1 when they differ.
 
 ``subscribe`` takes a block or the name of a group without its instance
 number (``IED01_LD0/LLN0$BR$CB_LDPHAS1_DQPO``): it picks a free instance,
-enables it, prints the decoded reports and disables it on Ctrl-C.
+enables it, prints the decoded reports and disables it on Ctrl-C. It exits
+with 1 when the association is lost.
 
 ``association`` prints what the server accepted: largest PDU, requests
 in flight, nesting level and the services it supports.
@@ -45,6 +46,7 @@ from open61850.mms import (
     DataAccessError,
     InformationReport,
     MmsClient,
+    MmsConnectionError,
     MmsError,
     MmsType,
     ObjectName,
@@ -58,6 +60,20 @@ from open61850.mms import (
 )
 from open61850.mms.reference import data_set_object_name
 from open61850.mms.types import describe
+from open61850.scl import SclError
+
+
+def parse_server(text: str) -> tuple[str, int]:
+    """``HOST``, ``HOST:PORT``, ``[IPV6]:PORT`` or an IPv6 address alone."""
+    host, port = text, ""
+    if text.startswith("["):
+        host, _, rest = text[1:].partition("]")
+        port = rest.removeprefix(":")
+    elif text.count(":") == 1:
+        host, _, port = text.partition(":")
+    if not host or not (port or "102").isdigit():
+        raise argparse.ArgumentTypeError(f"{text!r} is not HOST[:PORT]")
+    return host, int(port or 102)
 
 
 def parse_name(text: str) -> ObjectName:
@@ -210,10 +226,12 @@ def cmd_subscribe(client: MmsClient, args: argparse.Namespace, reports: queue.Qu
     print(f"enabling {status.rcb} (RptID {status.rpt_id}, data set {status.dat_set}, {len(members)} members)")
     rcb.enable(client, status.rcb, settings)
     try:
-        while client.is_connected:
+        while True:
             try:
                 message = reports.get(timeout=1)
             except queue.Empty:
+                if not client.is_connected:
+                    raise MmsConnectionError(str(client.wait_closed())) from None
                 continue
             if not is_report(message):
                 print(f"informationReport {message.variables}: {message.results}")
@@ -251,7 +269,7 @@ def cmd_operate(client: MmsClient, args: argparse.Namespace) -> None:
     ctl_model = control.read_ctl_model(client, obj)
     print(f"{obj}: {control.CTL_MODELS.get(ctl_model, ctl_model)}", flush=True)
     result = control.operate(
-        client, obj, args.value, origin=control.Origin(control.OR_CAT_STATION_CONTROL, b"po"),
+        client, obj, args.value, origin=control.Origin(control.OR_CAT_STATION_CONTROL, args.originator.encode()),
         ctl_num=args.ctl_num, test=args.test, ctl_model=ctl_model,
     )
     print(f"done: {result}")
@@ -266,7 +284,7 @@ def _type_or_none(client: MmsClient, name: ObjectName) -> Optional[MmsType]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("server", help="HOST or HOST:PORT (default port 102)")
+    parser.add_argument("server", type=parse_server, help="HOST, HOST:PORT or [IPV6]:PORT (default port 102)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("association")
     sub.add_parser("domains")
@@ -291,13 +309,14 @@ def main() -> int:
     p.add_argument("name", type=parse_control)
     p.add_argument("value", type=parse_ctl_val)
     p.add_argument("--ctl-num", type=int, default=0)
+    p.add_argument("--originator", default="open61850", help="orIdent, who gives the order (default: open61850)")
     p.add_argument("--test", action="store_true", help="set the Test flag")
     args = parser.parse_args()
 
-    host, _, port = args.server.partition(":")
+    host, port = args.server
     reports: queue.Queue[InformationReport] = queue.Queue()
     try:
-        with MmsClient.connect(host, int(port or 102), on_information_report=reports.put) as client:
+        with MmsClient.connect(host, port, on_information_report=reports.put) as client:
             if args.command == "subscribe":
                 cmd_subscribe(client, args, reports)
             elif args.command == "compare-scl":
@@ -310,7 +329,7 @@ def main() -> int:
                 }[args.command](
                     client, args
                 )
-    except MmsError as exc:
+    except (MmsError, SclError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 0

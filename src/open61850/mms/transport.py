@@ -3,14 +3,16 @@
 
 """ISO transport over TCP: TPKT (RFC 1006) and COTP class 0 (ISO 8073).
 
-Only what an MMS client needs: connection request/confirm, data TPDUs with
-segmentation on send and reassembly on receive.
+What MMS needs: connection request/confirm, data TPDUs with segmentation on
+send and reassembly on receive, and the socket options that notice a peer
+that vanished.
 """
 
 from __future__ import annotations
 
 import socket
 import struct
+import sys
 import threading
 from typing import Optional
 
@@ -22,6 +24,7 @@ __all__ = [
     "send_tpkt",
     "recv_tpkt",
     "connection_request",
+    "watch_peer",
     "IsoConnection",
 ]
 
@@ -93,6 +96,31 @@ def connection_request(
     fixed = bytes([_CR, 0, 0]) + src_ref.to_bytes(2, "big") + b"\x00"
     body = fixed + params
     return bytes([len(body)]) + body
+
+
+def watch_peer(sock: socket.socket, *, send_timeout: Optional[float], keepalive: Optional[float]) -> None:
+    """Bound blocking sends and notice a peer that went away without closing (host down, cable).
+
+    The socket stays blocking for recv(); a send() without progress for ``send_timeout`` seconds fails.
+    ``keepalive``: TCP keepalive and TCP_USER_TIMEOUT notice a silent peer within about that many seconds.
+    """
+    if send_timeout is not None:
+        # SO_SNDTIMEO: settimeout() would bound recv() too.
+        if sys.platform == "win32":  # a DWORD of milliseconds
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, max(1, int(send_timeout * 1000)))
+        else:  # a struct timeval
+            seconds = int(send_timeout)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO,
+                            struct.pack("ll", seconds, int((send_timeout - seconds) * 1e6)))
+    if keepalive is None or sock.family not in (socket.AF_INET, socket.AF_INET6):
+        return
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    # Probes after keepalive/2 of silence, 5 of them keepalive/10 apart.
+    for option, value in (("TCP_KEEPIDLE", keepalive / 2), ("TCP_KEEPALIVE", keepalive / 2),
+                          ("TCP_KEEPINTVL", keepalive / 10), ("TCP_KEEPCNT", 5),
+                          ("TCP_USER_TIMEOUT", keepalive * 1000)):  # unacknowledged data, in ms
+        if hasattr(socket, option):
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, option), max(1, int(value)))
 
 
 class IsoConnection:
@@ -182,6 +210,10 @@ class IsoConnection:
                 raise TransportError(f"TSDU above {self.max_tsdu} bytes")
             if payload[2] & _EOT:
                 return b"".join(chunks)
+
+    def watch(self, *, send_timeout: Optional[float], keepalive: Optional[float]) -> None:
+        """Bound the sends and notice a peer that vanished: :func:`watch_peer`."""
+        watch_peer(self._sock, send_timeout=send_timeout, keepalive=keepalive)
 
     def settimeout(self, timeout: Optional[float]) -> None:
         """Bound each blocking receive and send (None: no bound); a timeout raises :class:`TimeoutError`."""

@@ -28,7 +28,7 @@ import itertools
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, TypeVar
 
 from .. import ber
 from ..data import IECData
@@ -37,6 +37,7 @@ from .association import Association, AssociationParameters, association_request
 from .errors import (
     DataAccessError,
     MmsConnectionError,
+    MmsError,
     MmsProtocolError,
     MmsReject,
     MmsTimeout,
@@ -54,6 +55,7 @@ __all__ = [
 
 
 InformationReportCallback = Callable[[InformationReport], None]
+_T = TypeVar("_T")
 
 
 @dataclass
@@ -83,6 +85,7 @@ class MmsClient:
         self._pending: dict[int, _Pending] = {}
         self._lock = threading.Lock()
         self._closed = threading.Event()
+        self._concluded = threading.Event()  # the server answered a conclude
         self._close_reason: Optional[BaseException] = None
         self._receiver: Optional[threading.Thread] = None
         self.callback_errors = 0  # exceptions raised by report callbacks and listeners
@@ -100,8 +103,14 @@ class MmsClient:
         timeout: float = 10.0,
         on_information_report: Optional[InformationReportCallback] = None,
         association: AssociationParameters = AssociationParameters(),
+        keepalive: Optional[float] = 20.0,
     ) -> MmsClient:
-        """Open TCP, COTP and the MMS association, then start receiving."""
+        """Open TCP, COTP and the MMS association, then start receiving.
+
+        ``timeout`` bounds the connection, then each request (:attr:`request_timeout`) and each send. ``keepalive``
+        (seconds, None for the system's defaults): a server that vanishes without closing (host down, cable) ends
+        the association within about that time, where a client that only listens to reports would wait for ever.
+        """
         try:
             conn = IsoConnection.connect(host, port, timeout=timeout)
         except OSError as exc:
@@ -112,6 +121,13 @@ class MmsClient:
             if response is None:
                 raise MmsConnectionError("connection closed during association")
             accepted = decode_association_response(response)
+            conn.watch(send_timeout=timeout, keepalive=keepalive)
+        except MmsError:
+            conn.close()
+            raise
+        except OSError as exc:  # a reset after the COTP confirm
+            conn.close()
+            raise MmsConnectionError(f"connection lost during association: {exc}") from exc
         except BaseException:
             conn.close()
             raise
@@ -130,6 +146,20 @@ class MmsClient:
             self._conn.close()
         if self._receiver is not None and self._receiver is not threading.current_thread():
             self._receiver.join(timeout=5)
+
+    def conclude(self, timeout: float = 2.0) -> bool:
+        """End the association as MMS does (conclude), then close; whether the server agreed within ``timeout`` s.
+
+        :meth:`close` closes the connection at once; most servers take both the same way.
+        """
+        try:
+            if not self._closed.is_set():
+                self._conn.send(pdu.wrap(pdu.conclude_request()))
+            self._concluded.wait(timeout)
+        except OSError:
+            pass
+        self.close()
+        return self._concluded.is_set()
 
     @property
     def local_address(self) -> Optional[str]:
@@ -200,6 +230,8 @@ class MmsClient:
                     self.callback_errors += 1
                     self.last_callback_error = exc
             return
+        if isinstance(incoming, pdu.ConcludeResponse):
+            self._concluded.set()
         invoke_id = getattr(incoming, "invoke_id", None)
         if invoke_id is None:
             return  # unsolicited reject or conclude
@@ -256,7 +288,11 @@ class MmsClient:
         except OSError as exc:
             with self._lock:
                 self._pending.pop(invoke_id, None)
-            raise MmsConnectionError(f"send failed: {exc}") from exc
+            # Part of the request may have gone: nothing sent after it would be understood.
+            error = MmsConnectionError(f"send failed: {exc}")
+            self._fail_all(error)
+            self._conn.close()
+            raise error from exc
         if not pending.done.wait(timeout):
             with self._lock:
                 self._pending.pop(invoke_id, None)
@@ -271,11 +307,15 @@ class MmsClient:
         assert isinstance(response, pdu.ConfirmedResponse)
         return response
 
-    def _service(self, service: bytes, expected: int) -> bytes:
+    def _service(self, service: bytes, expected: int, decode: Callable[[bytes], _T]) -> _T:
+        """The decoded content of a response; MmsProtocolError when it is not what the service answers."""
         response = self.request(service)
         if response.service != expected:
             raise MmsProtocolError(f"expected service [{expected}] response, got [{response.service}]")
-        return response.content
+        try:
+            return decode(response.content)
+        except (ValueError, LookupError) as exc:  # BerError is a ValueError
+            raise MmsProtocolError(f"undecodable response to service [{expected}]: {exc}") from exc
 
     def get_name_list(
         self, object_class: int, domain: Optional[str] = None, *, max_pages: int = 10_000
@@ -284,10 +324,10 @@ class MmsClient:
         names: list[str] = []
         continue_after: Optional[str] = None
         for _ in range(max_pages):
-            content = self._service(
-                pdu.get_name_list_request(object_class, domain, continue_after), pdu.SERVICE_GET_NAME_LIST
+            page, more_follows = self._service(
+                pdu.get_name_list_request(object_class, domain, continue_after), pdu.SERVICE_GET_NAME_LIST,
+                pdu.get_name_list_response,
             )
-            page, more_follows = pdu.get_name_list_response(content)
             names.extend(page)
             if not more_follows or not page:
                 break
@@ -302,7 +342,7 @@ class MmsClient:
         ``IED01_LD0/LLN0.Mod.stVal[ST]`` or ``IED01_LD0/LLN0$ST$Mod$stVal``.
         """
         objects = [to_object_name(n) for n in names]
-        results = pdu.read_response(self._service(pdu.read_request(objects), pdu.SERVICE_READ))
+        results = self._service(pdu.read_request(objects), pdu.SERVICE_READ, pdu.read_response)
         if len(results) != len(names):
             raise MmsProtocolError(f"read {len(names)} variables, got {len(results)} results")
         return results
@@ -316,7 +356,7 @@ class MmsClient:
 
     def write_many(self, names: Sequence[Name], values: list[IECData]) -> list[Optional[DataAccessError]]:
         objects = [to_object_name(n) for n in names]
-        results = pdu.write_response(self._service(pdu.write_request(objects, values), pdu.SERVICE_WRITE))
+        results = self._service(pdu.write_request(objects, values), pdu.SERVICE_WRITE, pdu.write_response)
         if len(results) != len(names):
             raise MmsProtocolError(f"wrote {len(names)} variables, got {len(results)} results")
         return results
@@ -329,18 +369,17 @@ class MmsClient:
 
     def get_type(self, name: Name) -> MmsType:
         """Type of a variable (GetVariableAccessAttributes)."""
-        content = self._service(
-            pdu.get_variable_access_attributes_request(to_object_name(name)), pdu.SERVICE_GET_VARIABLE_ACCESS_ATTRIBUTES
+        return self._service(
+            pdu.get_variable_access_attributes_request(to_object_name(name)),
+            pdu.SERVICE_GET_VARIABLE_ACCESS_ATTRIBUTES, get_variable_access_attributes_response,
         )
-        return get_variable_access_attributes_response(content)
 
     def get_data_set_members(self, name: Name) -> list[ObjectName]:
         """Members of a data set: ``LD/LLN0.DSName``, ``LD/LLN0$DSName`` or its ObjectName."""
-        content = self._service(
+        return self._service(
             pdu.get_named_variable_list_attributes_request(data_set_object_name(name)),
-            pdu.SERVICE_GET_NAMED_VARIABLE_LIST_ATTRIBUTES,
+            pdu.SERVICE_GET_NAMED_VARIABLE_LIST_ATTRIBUTES, pdu.get_named_variable_list_attributes_response,
         )
-        return pdu.get_named_variable_list_attributes_response(content)
 
 
 def _invoke_id_of(mms_pdu: bytes) -> Optional[int]:

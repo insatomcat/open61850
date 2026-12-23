@@ -101,6 +101,8 @@ class RcbStatus:
 
     def describe(self) -> str:
         """Short state: ``free``, or why the block is in use."""
+        if self.rpt_ena is None:
+            return "unknown (RptEna not readable)"
         reasons = []
         if self.rpt_ena:
             reasons.append("enabled")
@@ -117,8 +119,8 @@ class RcbStatus:
 
     @property
     def free(self) -> bool:
-        """Neither enabled nor reserved."""
-        if self.rpt_ena:
+        """Neither enabled nor reserved; False too when RptEna could not be read (no such block)."""
+        if self.rpt_ena is not False:
             return False
         if self.resv:
             return False
@@ -136,7 +138,7 @@ class RcbStatus:
         """
         if self.free:
             return True
-        if self.rpt_ena or self.reserved_by_configuration or not address:
+        if self.rpt_ena is not False or self.reserved_by_configuration or not address:
             return False
         return _format_owner(self.owner) == address
 
@@ -227,6 +229,8 @@ class RcbSettings:
 
 
 _OBJECT_NON_EXISTENT = 10
+_OBJECT_VALUE_INVALID = 11
+_TEMPORARILY_UNAVAILABLE = 2
 _EDITION_2_ONLY = ("ResvTms",)  # absent from edition 1 BRCBs
 
 
@@ -235,7 +239,10 @@ def enable(client: MmsClient, rcb: ObjectName, settings: Optional[RcbSettings] =
 
     Each write is checked; the first failure raises :class:`RcbError`. A
     BRCB without ResvTms (edition 1, e.g. the SSC600) is enabled without
-    reservation.
+    reservation. An EntryID the server no longer knows
+    (object-value-invalid) is written again as zeros: the server sends its
+    whole buffer, where nothing of it would tell what was missed. After a
+    failure, what was reserved is released.
     """
     s = settings or RcbSettings()
     buffered = is_buffered(rcb)
@@ -265,7 +272,23 @@ def enable(client: MmsClient, rcb: ObjectName, settings: Optional[RcbSettings] =
         except DataAccessError as exc:
             if attribute in _EDITION_2_ONLY and exc.code == _OBJECT_NON_EXISTENT:
                 continue
+            if attribute == "EntryID" and exc.code == _OBJECT_VALUE_INVALID and s.entry_id != bytes(8):
+                try:
+                    client.write(_attr(rcb, attribute), OctetStringData(bytes(8)))
+                    continue
+                except DataAccessError as again:
+                    exc = again
+            if attribute not in ("ResvTms", "Resv"):
+                _release(client, rcb)
             raise RcbError(rcb, attribute, exc) from exc
+
+
+def _release(client: MmsClient, rcb: ObjectName) -> None:
+    """Undo a half-done :func:`enable`, so that the block does not stay reserved for nothing."""
+    try:
+        disable(client, rcb)
+    except (MmsError, OSError):
+        pass  # the first failure is the one to tell
 
 
 def disable(client: MmsClient, rcb: ObjectName) -> None:
@@ -275,7 +298,8 @@ def disable(client: MmsClient, rcb: ObjectName) -> None:
         try:
             client.write(_attr(rcb, "ResvTms"), IntData(0))
         except DataAccessError as exc:
-            if exc.code != _OBJECT_NON_EXISTENT:
+            # No ResvTms (edition 1), or the block was free once disabled and is another client's already.
+            if exc.code not in (_OBJECT_NON_EXISTENT, _TEMPORARILY_UNAVAILABLE):
                 raise
     else:
         client.write(_attr(rcb, "Resv"), BoolData(False))
