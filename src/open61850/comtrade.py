@@ -237,14 +237,18 @@ def _read_ascii(record: Comtrade, data: bytes) -> None:
         f = _fields(line)
         if len(f) < 2 + n_a + n_d:
             raise ComtradeError(f"sample line with {len(f)} fields, {2 + n_a + n_d} expected")
-        record.numbers.append(int(f[0]))
-        record.timestamps.append(int(f[1]) if f[1] else None)
-        for i in range(n_a):
-            text = f[2 + i]
-            value = float(text) if text else None
-            record.raw_analog[i].append(None if value is None or value == 99999 else value)
-        for i in range(n_d):
-            record.raw_digital[i].append(int(f[2 + n_a + i]))
+        try:
+            number, timestamp = int(f[0]), int(f[1]) if f[1] else None
+            values = [float(text) if text else None for text in f[2:2 + n_a]]
+            states = [int(text) for text in f[2 + n_a:2 + n_a + n_d]]
+        except ValueError as exc:
+            raise ComtradeError(f"bad sample line {line[:80]!r}: {exc}") from exc
+        record.numbers.append(number)
+        record.timestamps.append(timestamp)
+        for column, value in zip(record.raw_analog, values):
+            column.append(None if value is None or value == 99999 or math.isnan(value) else value)
+        for channel, state in zip(record.raw_digital, states):
+            channel.append(state)
 
 
 _BINARY = {"BINARY": ("h", -0x8000), "BINARY32": ("i", -0x80000000), "FLOAT32": ("f", None)}
@@ -294,19 +298,24 @@ def _number(value: float) -> str:
     return repr(float(value))
 
 
+def _name(text: str) -> str:
+    """A name as a .cfg field holds it: a comma or a line break would end the field."""
+    return " ".join(text.replace(",", " ").split())
+
+
 def _clock(when: Optional[datetime]) -> str:
     return when.strftime("%d/%m/%Y,%H:%M:%S.%f") if when is not None else ","
 
 
 def _cfg_text(record: Comtrade) -> str:
     n_a, n_d = len(record.analog_channels), len(record.digital_channels)
-    lines = [f"{record.station},{record.device},{record.revision}", f"{n_a + n_d},{n_a}A,{n_d}D"]
+    lines = [f"{_name(record.station)},{_name(record.device)},{record.revision}", f"{n_a + n_d},{n_a}A,{n_d}D"]
     for k, c in enumerate(record.analog_channels, 1):
-        lines.append(",".join([str(k), c.ch_id, c.phase, c.ccbm, c.unit, _number(c.a), _number(c.b),
+        lines.append(",".join([str(k), _name(c.ch_id), _name(c.phase), _name(c.ccbm), _name(c.unit), _number(c.a), _number(c.b),
                                _number(c.skew_us), _number(c.min), _number(c.max), _number(c.primary),
                                _number(c.secondary), c.ps]))
     for k, d in enumerate(record.digital_channels, 1):
-        lines.append(",".join([str(k), d.ch_id, d.phase, d.ccbm, str(d.normal)]))
+        lines.append(",".join([str(k), _name(d.ch_id), _name(d.phase), _name(d.ccbm), str(d.normal)]))
     lines.append(_number(record.frequency))
     lines.append(str(len(record.rates)))
     lines += [f"{_number(rate)},{last}" for rate, last in record.rates] or [f"0,{len(record.numbers)}"]
@@ -323,7 +332,9 @@ def _dat_ascii(record: Comtrade) -> bytes:
     for k, number in enumerate(record.numbers):
         timestamp = record.timestamps[k] if k < len(record.timestamps) else None
         fields = [str(number), "" if timestamp is None else str(timestamp)]
-        fields += [missing if raw[k] is None else _number(raw[k]) for raw in record.raw_analog]  # type: ignore[arg-type]
+        for raw in record.raw_analog:
+            value = raw[k]
+            fields.append(missing if value is None or math.isnan(value) else _number(value))
         fields += [str(states[k]) for states in record.raw_digital]
         rows.append(",".join(fields))
     return ("\r\n".join(rows) + "\r\n").encode("latin-1") if rows else b""
@@ -338,6 +349,11 @@ def _dat_binary(record: Comtrade) -> bytes:
     out = bytearray(row.size * len(record.numbers))
     for k, number in enumerate(record.numbers):
         timestamp = record.timestamps[k] if k < len(record.timestamps) else None
+        if timestamp is not None and not 0 <= timestamp < 0xFFFFFFFF:  # 71 minutes in microseconds
+            if not record.rates:
+                raise ComtradeError(f"sample {number}: timestamp {timestamp} does not fit 32 bits (a larger timemult, "
+                                    "or the sample rate)")
+            timestamp = None  # the rate gives the times
         values: list[Union[int, float]] = [number, 0xFFFFFFFF if timestamp is None else timestamp]
         for raw in record.raw_analog:
             value = raw[k]
@@ -355,7 +371,10 @@ def _dat_binary(record: Comtrade) -> bytes:
             if states[k]:
                 packed[i // 16] |= 1 << (i % 16)
         values += packed
-        row.pack_into(out, k * row.size, *values)
+        try:
+            row.pack_into(out, k * row.size, *values)
+        except (struct.error, OverflowError) as exc:
+            raise ComtradeError(f"sample {number} does not fit {record.data_format}: {exc}") from exc
     return bytes(out)
 
 
@@ -366,7 +385,10 @@ def save_comtrade(record: Comtrade, cfg: Union[str, Path], dat: Union[str, Path,
     the raw ones (``raw_analog``: the file's value is ``a * raw + b``), None
     or NaN for a missing sample; BINARY and BINARY32 round them to integers.
     ``numbers`` gives the sample numbers, ``timestamps`` their times (None:
-    none). Each file is written whole or not at all.
+    none; so are, in the binary formats of a record with a sample rate,
+    those beyond 32 bits). In names, a comma becomes a space, and a
+    character outside Latin-1 a question mark. Each file is written whole
+    or not at all.
     """
     if record.revision not in _MISSING_ASCII:
         raise ComtradeError(f"revision {record.revision!r} is not written (1999, 2013)")
@@ -380,7 +402,7 @@ def save_comtrade(record: Comtrade, cfg: Union[str, Path], dat: Union[str, Path,
     cfg_path = Path(cfg)
     dat_path = Path(dat) if dat is not None else cfg_path.with_suffix(".dat")
     data = _dat_ascii(record) if record.data_format == "ASCII" else _dat_binary(record)
-    for path, content in ((dat_path, data), (cfg_path, _cfg_text(record).encode("latin-1"))):
+    for path, content in ((dat_path, data), (cfg_path, _cfg_text(record).encode("latin-1", "replace"))):
         temporary = path.with_name(f".{path.name}.tmp")
         temporary.write_bytes(content)
         os.replace(temporary, path)

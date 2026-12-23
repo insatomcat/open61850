@@ -130,6 +130,19 @@ def test_non_ethernet_link_is_refused() -> None:
         list(pcap.read_pcap(io.BytesIO(raw)))
 
 
+def test_the_fcs_length_of_the_link_type_is_set_aside() -> None:
+    """Bit 26 says that the top four bits hold the FCS length: such a file was refused as not Ethernet."""
+    raw = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 0x44000001) + struct.pack("<IIII", 1, 0, 1, 1) + b"x"
+    assert [f.data for f in pcap.read_pcap(io.BytesIO(raw))] == [b"x"]
+
+
+@pytest.mark.parametrize("block", [_block("<", 3, b""), _block("<", 2, bytes(16))])
+def test_a_packet_block_too_short_for_its_header_is_a_pcap_error(block: bytes) -> None:
+    raw = _shb("<") + _block("<", 1, struct.pack("<HHI", 1, 0, 0)) + block
+    with pytest.raises(pcap.PcapError, match="truncated"):
+        list(pcap.read_pcap(io.BytesIO(raw)))
+
+
 @pytest.mark.parametrize("name", ["ns", "us"])
 def test_truncated_file_yields_complete_frames_then_raises(name: str) -> None:
     raw = EDITCAP[name]

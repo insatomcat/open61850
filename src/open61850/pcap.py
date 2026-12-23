@@ -104,8 +104,8 @@ def _check_link(linktype: int) -> None:
 
 def _read_pcap(handle: BinaryIO, order: str, units: int) -> Iterator[CapturedFrame]:
     header = _exact(handle, 20, "pcap header")
-    # The upper bits of the link type field carry the FCS length, if any.
-    _check_link(struct.unpack(order + "I", header[16:20])[0] & 0x0FFFFFFF)
+    # The upper half of the link type field carries the FCS length and its flag, if any.
+    _check_link(struct.unpack(order + "I", header[16:20])[0] & 0xFFFF)
     record = struct.Struct(order + "IIII")
     while True:
         raw = handle.read(16)
@@ -209,12 +209,16 @@ def _read_pcapng(handle: BinaryIO, first: bytes) -> Iterator[CapturedFrame]:
                     outgoing = struct.unpack(order + "I", value)[0] & 3 == _EPB_OUTBOUND
             yield iface.frame((high << 32) | low, data, outgoing)
         elif block_type == _SPB:
+            if len(body) < 4:
+                raise PcapError("truncated simple packet block")
             iface = _lookup(interfaces, 0)
             original = struct.unpack_from(order + "I", body)[0]
             captured = min(original, iface.snaplen or original, len(body) - 4)
             # A Simple Packet Block has no timestamp.
             yield CapturedFrame(0.0, body[4 : 4 + captured], False, 0)
         elif block_type == _PB:
+            if len(body) < 20:
+                raise PcapError("truncated packet block")
             iface_id, _drops, high, low, captured, _original = struct.unpack_from(order + "HHIIII", body)
             iface = _lookup(interfaces, iface_id)
             yield iface.frame((high << 32) | low, body[20 : 20 + captured], False)

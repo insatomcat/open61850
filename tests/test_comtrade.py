@@ -178,6 +178,51 @@ def test_save_refuses(tmp_path) -> None:
     assert not list(tmp_path.iterdir())
 
 
+def test_ascii_missing_samples(tmp_path) -> None:
+    """NaN was written as "nan", which other readers refuse, where None became the missing value."""
+    record = _record("ASCII", "1999")
+    record.raw_analog[0][7] = math.nan
+    save_comtrade(record, tmp_path / "rec.cfg")
+    assert "nan" not in (tmp_path / "rec.dat").read_text()
+    back = load_comtrade(tmp_path / "rec.cfg")
+    assert back.raw_analog[0][7] is None and back.raw_analog[0][8] == IA[8]
+
+
+def test_names_that_a_cfg_cannot_hold(tmp_path) -> None:
+    """A comma shifted every field after it: the file did not read back."""
+    record = _record("BINARY32", "2013")
+    record.station = "STATION01, bay 2"
+    record.analog_channels[0].ch_id = "IA, line\n1"
+    record.digital_channels[0].ch_id = "TRIP \u0394"
+    save_comtrade(record, tmp_path / "rec.cfg")
+    back = load_comtrade(tmp_path / "rec.cfg")
+    assert back.station == "STATION01 bay 2" and back.device == "REC01"
+    assert [c.ch_id for c in back.analog_channels] == ["IA line 1", "VA"] and back.analog_channels[0].a == 0.01
+    assert back.digital_channels[0].ch_id == "TRIP ?"
+
+
+def test_timestamps_beyond_32_bits(tmp_path) -> None:
+    """71 minutes in microseconds: struct.error, and no record."""
+    record = _record("BINARY32", "2013")
+    record.timestamps = [2**32 - 2000 + n * 1000 for n in range(N)]
+    save_comtrade(record, tmp_path / "rec.cfg")
+    back = load_comtrade(tmp_path / "rec.cfg")
+    assert back.timestamps == [2**32 - 2000, 2**32 - 1000] + [None] * (N - 2)
+    assert back.times()[-1] == pytest.approx(0.039)
+    record.rates = []
+    with pytest.raises(ComtradeError, match="timemult"):
+        save_comtrade(record, tmp_path / "other.cfg")
+
+
+def test_a_bad_sample_is_a_comtrade_error(tmp_path) -> None:
+    cfg = _write(tmp_path, "ASCII")
+    text = (tmp_path / "ASCII.dat").read_text().splitlines()
+    text[3] = "4,3000,12x,0,0,0"
+    (tmp_path / "ASCII.dat").write_text("\n".join(text))
+    with pytest.raises(ComtradeError, match="12x"):
+        load_comtrade(cfg)
+
+
 def test_save_many_digital_channels(tmp_path) -> None:
     record = _record("BINARY32", "2013")
     record.digital_channels = [DigitalChannel(k + 1, f"D{k}", "", "", 0) for k in range(20)]
