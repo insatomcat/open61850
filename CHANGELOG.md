@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.33 (2026-12-24)
 
 From an audit of the whole code. What a client of the server may notice:
 `ctlModel` read-only, an Oper that must match its SBOw, unknown DatSet
