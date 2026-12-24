@@ -14,7 +14,7 @@ use open61850_core::goose::{self, GoosePdu};
 use open61850_core::time::UtcTime;
 
 /// Tags that decode as Raw (not one the decoder interprets, nor a structure or an array).
-const RAW_TAGS: [u32; 6] = [0x00, 0x8B, 0x8E, 0x90, 0x9F20, 0xBF48];
+const RAW_TAGS: [u32; 6] = [0x00, 0x8B, 0x8E, 0x8F, 0x9F20, 0xBF48];
 
 #[derive(Arbitrary, Debug)]
 enum Value {
