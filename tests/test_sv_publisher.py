@@ -631,4 +631,5 @@ def test_python_engine_skips_ahead_after_a_long_delay() -> None:
     assert len(wire.sent) < 0.6 * rate // 2  # 0.3 s of frames, where the 600 behind went at once
     when, frame = wire.sent[1]
     pdu = sv.decode_sv_frame(frame)[1]  # type: ignore[index]
-    assert abs(when - (int(when) + pdu.asdus[0].smp_cnt / rate)) < 0.05  # the frame now due
+    late = (when - pdu.asdus[0].smp_cnt / rate) % 1.0  # modulo the second: the last frame of one may go in the next
+    assert min(late, 1.0 - late) < 0.05  # the frame now due
