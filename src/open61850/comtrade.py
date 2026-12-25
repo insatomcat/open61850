@@ -22,6 +22,7 @@ reading in a browser, with a viewer that draws a record in a page.
 from __future__ import annotations
 
 import bisect
+import contextlib
 import math
 import os
 import struct
@@ -387,8 +388,8 @@ def save_comtrade(record: Comtrade, cfg: Union[str, Path], dat: Union[str, Path,
     ``numbers`` gives the sample numbers, ``timestamps`` their times (None:
     none; so are, in the binary formats of a record with a sample rate,
     those beyond 32 bits). In names, a comma becomes a space, and a
-    character outside Latin-1 a question mark. Each file is written whole
-    or not at all.
+    character outside Latin-1 a question mark. The two files are written
+    whole, or neither: on a failure (a full disk) nothing is left of them.
     """
     if record.revision not in _MISSING_ASCII:
         raise ComtradeError(f"revision {record.revision!r} is not written (1999, 2013)")
@@ -402,10 +403,18 @@ def save_comtrade(record: Comtrade, cfg: Union[str, Path], dat: Union[str, Path,
     cfg_path = Path(cfg)
     dat_path = Path(dat) if dat is not None else cfg_path.with_suffix(".dat")
     data = _dat_ascii(record) if record.data_format == "ASCII" else _dat_binary(record)
-    for path, content in ((dat_path, data), (cfg_path, _cfg_text(record).encode("latin-1", "replace"))):
-        temporary = path.with_name(f".{path.name}.tmp")
-        temporary.write_bytes(content)
-        os.replace(temporary, path)
+    contents = ((dat_path, data), (cfg_path, _cfg_text(record).encode("latin-1", "replace")))
+    temporaries = [path.with_name(f".{path.name}.tmp") for path, _content in contents]
+    try:
+        for temporary, (_path, content) in zip(temporaries, contents):
+            temporary.write_bytes(content)
+        for temporary, (path, _content) in zip(temporaries, contents):  # the .cfg last: it says the record is there
+            os.replace(temporary, path)
+    except BaseException:
+        for temporary in temporaries:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+        raise
 
 
 def resample(times: list[float], values: list[float], rate: int) -> list[float]:

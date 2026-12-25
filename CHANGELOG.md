@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `save_comtrade` leaves nothing of a record it cannot write: on a full
+  disk its hidden temporary file stayed (`.<name>.dat.tmp`), or the
+  `.dat` without its `.cfg`.
+
 ## 0.9.33 (2026-12-24)
 
 From an audit of the whole code. What a client of the server may notice:

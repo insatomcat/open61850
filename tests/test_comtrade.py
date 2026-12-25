@@ -19,6 +19,7 @@ import struct
 import subprocess
 import zipfile
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -302,3 +303,20 @@ def test_the_rx_view_takes_a_fault_in_and_leaves_a_load_out(tmp_path) -> None:
     assert r0 < 0 and r1 > 25.75 and x0 < 1.92 < x1
     assert seen["load"] == seen["line"] and seen["line"][1] < 25.75
     assert seen["arrow"] == [336, 170, 0] and seen["up"] == [170, 4, -90]
+
+
+@pytest.mark.parametrize("refused", [".rec.dat.tmp", ".rec.cfg.tmp"])
+def test_a_record_that_cannot_be_written_leaves_nothing(tmp_path, monkeypatch, refused: str) -> None:
+    """A full disk, met half way through either file: its temporary stayed, hidden, and the .dat without its .cfg."""
+    write = Path.write_bytes
+
+    def full(path: Path, content: bytes) -> int:
+        if path.name == refused:
+            write(path, content[: len(content) // 2])
+            raise OSError(28, "No space left on device")
+        return write(path, content)
+
+    monkeypatch.setattr(Path, "write_bytes", full)
+    with pytest.raises(OSError, match="No space left"):
+        save_comtrade(_record("BINARY32", "2013"), tmp_path / "rec.cfg")
+    assert list(tmp_path.iterdir()) == []
