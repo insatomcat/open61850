@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.34 (2026-12-25)
 
 - `save_comtrade` leaves nothing of a record it cannot write: on a full
   disk its hidden temporary file stayed (`.<name>.dat.tmp`), or the
