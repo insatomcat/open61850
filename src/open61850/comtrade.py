@@ -26,10 +26,11 @@ import contextlib
 import math
 import os
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 __all__ = [
     "AnalogChannel",
@@ -341,41 +342,98 @@ def _dat_ascii(record: Comtrade) -> bytes:
     return ("\r\n".join(rows) + "\r\n").encode("latin-1") if rows else b""
 
 
-def _dat_binary(record: Comtrade) -> bytes:
+# Per bit of a byte: a digital state at that bit, whatever its value but 0.
+_STATE_AT_BIT = [bytes([0] + [1 << bit] * 255) for bit in range(8)]
+
+
+def _analog_column(raw: Sequence[Any], code: str, missing: Optional[int]) -> bytes:
+    """A channel's samples one after the other; OverflowError or struct.error when one does not fit the format."""
+    gaps = 0
+    if missing is None:
+        column = [math.nan if v is None or v != v else v for v in raw]  # one NaN for all: theirs differ in bits
+    else:
+        try:
+            column = list(map(round, raw))
+        except (TypeError, ValueError):  # None, NaN: missing samples
+            column = [missing if v is None or v != v else round(v) for v in raw]
+            gaps = sum(v is None or v != v for v in raw)
+        if column.count(missing) != gaps:  # struct refuses the values further out
+            raise OverflowError("a value reads as a missing sample")
+    return struct.pack(f"<{len(column)}{code}", *column)
+
+
+def _state_bytes(states: Sequence[int]) -> Union[bytes, bytearray]:
+    """A digital channel's samples, one byte each, 0 when the state is false."""
+    if isinstance(states, (bytes, bytearray)):
+        return states
+    if isinstance(states, list):
+        with contextlib.suppress(TypeError, ValueError):  # not all integers of a byte
+            return bytes(states)
+    return bytes(map(bool, states))
+
+
+def _misfit(record: Comtrade) -> ComtradeError:
+    """Names the first sample that ``record``'s binary format cannot hold."""
     code, missing = _BINARY[record.data_format]
-    n_a, n_d = len(record.analog_channels), len(record.digital_channels)
-    words = (n_d + 15) // 16
-    row = struct.Struct(f"<II{n_a}{code}{words}H")
-    low, high = {"h": (-0x7FFF, 0x7FFF), "i": (-0x7FFFFFFF, 0x7FFFFFFF)}.get(code, (None, None))
-    out = bytearray(row.size * len(record.numbers))
+    row = struct.Struct(f"<II{len(record.analog_channels)}{code}")
     for k, number in enumerate(record.numbers):
         timestamp = record.timestamps[k] if k < len(record.timestamps) else None
         if timestamp is not None and not 0 <= timestamp < 0xFFFFFFFF:  # 71 minutes in microseconds
             if not record.rates:
-                raise ComtradeError(f"sample {number}: timestamp {timestamp} does not fit 32 bits (a larger timemult, "
-                                    "or the sample rate)")
-            timestamp = None  # the rate gives the times
-        values: list[Union[int, float]] = [number, 0xFFFFFFFF if timestamp is None else timestamp]
+                return ComtradeError(f"sample {number}: timestamp {timestamp} does not fit 32 bits (a larger timemult, "
+                                     "or the sample rate)")
+            timestamp = None
+        values: list[Union[int, float]] = [number, 0 if timestamp is None else timestamp]
         for raw in record.raw_analog:
             value = raw[k]
-            if value is None or (isinstance(value, float) and math.isnan(value)):
-                values.append(math.nan if missing is None else missing)
-            elif missing is None:
-                values.append(value)
-            else:
-                integer = round(value)
-                if low is None or high is None or not low <= integer <= high:
-                    raise ComtradeError(f"sample {number}: {value} does not fit {record.data_format}")
-                values.append(integer)
-        packed = [0] * words
-        for i, states in enumerate(record.raw_digital):
-            if states[k]:
-                packed[i // 16] |= 1 << (i % 16)
-        values += packed
+            if value is None or value != value:
+                value = 0
+            elif missing is not None:
+                try:
+                    integer = round(value)
+                except OverflowError:  # infinite
+                    integer = missing
+                if not missing < integer <= ~missing:
+                    return ComtradeError(f"sample {number}: {value} does not fit {record.data_format}")
+                value = integer
+            values.append(value)
         try:
-            row.pack_into(out, k * row.size, *values)
+            row.pack(*values)
         except (struct.error, OverflowError) as exc:
-            raise ComtradeError(f"sample {number} does not fit {record.data_format}: {exc}") from exc
+            return ComtradeError(f"sample {number} does not fit {record.data_format}: {exc}")
+    return ComtradeError(f"a sample does not fit {record.data_format}")
+
+
+def _dat_binary(record: Comtrade) -> bytes:
+    """The samples, filled in channel by channel: sample by sample, each value costs a turn of a Python loop."""
+    code, missing = _BINARY[record.data_format]
+    count, n_a, n_d = len(record.numbers), len(record.analog_channels), len(record.digital_channels)
+    width = struct.calcsize(f"<{code}")
+    digital = 8 + n_a * width  # where the digital channels start in a sample
+    size = digital + 2 * ((n_d + 15) // 16)
+    out = bytearray(size * count)
+
+    def put(column: bytes, offset: int, width: int) -> None:
+        for b in range(width):
+            out[offset + b::size] = column[b::width]
+
+    timestamps = list(record.timestamps[:count])
+    timestamps += [None] * (count - len(timestamps))
+    stamps = [t if t is not None and 0 <= t < 0xFFFFFFFF else 0xFFFFFFFF for t in timestamps]
+    try:
+        if not record.rates and stamps.count(0xFFFFFFFF) != timestamps.count(None):  # else the rate gives the times
+            raise OverflowError("a timestamp does not fit 32 bits")
+        put(struct.pack(f"<{count}I", *record.numbers), 0, 4)
+        put(struct.pack(f"<{count}I", *stamps), 4, 4)
+        for i, raw in enumerate(record.raw_analog):
+            put(_analog_column(raw, code, missing), 8 + i * width, width)
+    except (struct.error, OverflowError) as exc:
+        raise _misfit(record) from exc
+    for first in range(0, n_d, 8):  # eight channels to a byte, all their samples in one integer
+        packed = 0
+        for at_bit, states in zip(_STATE_AT_BIT, record.raw_digital[first:first + 8]):
+            packed |= int.from_bytes(_state_bytes(states).translate(at_bit), "little")
+        put(packed.to_bytes(count, "little"), digital + first // 8, 1)
     return bytes(out)
 
 

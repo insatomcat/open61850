@@ -14,20 +14,25 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import shutil
 import struct
 import subprocess
 import zipfile
+from array import array
 from datetime import datetime
 from pathlib import Path
+from typing import Union
 
 import pytest
 
 from open61850.comtrade import (
+    _BINARY,
     AnalogChannel,
     Comtrade,
     ComtradeError,
     DigitalChannel,
+    _dat_binary,
     load_comtrade,
     parse_cfg,
     resample,
@@ -233,6 +238,148 @@ def test_save_many_digital_channels(tmp_path) -> None:
     back = load_comtrade(tmp_path / "rec.cfg")
     assert back.raw_digital == record.raw_digital and back.timestamps == [None] * N
     assert back.times()[1] == pytest.approx(0.001)
+
+
+def _dat_by_sample(record: Comtrade) -> bytes:
+    """The .dat as versions up to 0.9.34 wrote it, one sample after the other: the reference of _dat_binary."""
+    code, missing = _BINARY[record.data_format]
+    n_a, n_d = len(record.analog_channels), len(record.digital_channels)
+    words = (n_d + 15) // 16
+    row = struct.Struct(f"<II{n_a}{code}{words}H")
+    low, high = {"h": (-0x7FFF, 0x7FFF), "i": (-0x7FFFFFFF, 0x7FFFFFFF)}.get(code, (None, None))
+    out = bytearray(row.size * len(record.numbers))
+    for k, number in enumerate(record.numbers):
+        timestamp = record.timestamps[k] if k < len(record.timestamps) else None
+        if timestamp is not None and not 0 <= timestamp < 0xFFFFFFFF:  # 71 minutes in microseconds
+            if not record.rates:
+                raise ComtradeError(f"sample {number}: timestamp {timestamp} does not fit 32 bits (a larger timemult, "
+                                    "or the sample rate)")
+            timestamp = None  # the rate gives the times
+        values: list[Union[int, float]] = [number, 0xFFFFFFFF if timestamp is None else timestamp]
+        for raw in record.raw_analog:
+            value = raw[k]
+            if value is None or (isinstance(value, float) and math.isnan(value)):
+                values.append(math.nan if missing is None else missing)
+            elif missing is None:
+                values.append(value)
+            else:
+                integer = round(value)
+                if low is None or high is None or not low <= integer <= high:
+                    raise ComtradeError(f"sample {number}: {value} does not fit {record.data_format}")
+                values.append(integer)
+        packed = [0] * words
+        for i, states in enumerate(record.raw_digital):
+            if states[k]:
+                packed[i // 16] |= 1 << (i % 16)
+        values += packed
+        try:
+            row.pack_into(out, k * row.size, *values)
+        except (struct.error, OverflowError) as exc:
+            raise ComtradeError(f"sample {number} does not fit {record.data_format}: {exc}") from exc
+    return bytes(out)
+
+
+BINARY_FORMATS = ["BINARY", "BINARY32", "FLOAT32"]
+_NEGATIVE_NAN, _OTHER_NAN = struct.unpack("<2d", struct.pack("<2Q", 0xFFF8000000000000, 0x7FF8000020000000))
+
+
+def _channels(data_format: str, n_a: int, n_d: int, n: int, arrays: bool = True, holes: bool = True) -> Comtrade:
+    """A record of any size, its values at the format's bounds, halfway between integers and at random."""
+    rng = random.Random(f"{data_format} {n_a} {n_d} {n}")
+    bound = {"BINARY": 0x7FFF, "BINARY32": 0x7FFFFFFF, "FLOAT32": 3e38}[data_format]
+    edges = [bound, -bound, 0.5, 1.5, 2.5, -0.5, -1.5, -0.0, 1e-42, 0.1] + [math.inf, -math.inf] * (data_format == "FLOAT32")
+    raw_analog: list = []
+    for i in range(n_a):
+        values: list = [rng.choice(edges) if rng.random() < 0.3 else rng.uniform(-bound, bound) for _ in range(n)]
+        if i % 2:
+            values = [v if math.isinf(v) else int(v) for v in values]
+        if holes and i % 3 == 0:
+            for k in rng.sample(range(n), n // 4):
+                values[k] = rng.choice([math.nan, _NEGATIVE_NAN, _OTHER_NAN] + [None] * (not arrays))
+        raw_analog.append(array("d", values) if arrays else values)
+    raw_digital: list = []
+    for i in range(n_d):
+        states = [rng.choice([0, 1]) if i % 4 else rng.choice([0, 0, 1, 2, 128, 255]) for _ in range(n)]
+        if arrays:
+            raw_digital.append([bytearray, bytes, lambda s: array("H", s)][i % 3](states))
+        else:
+            raw_digital.append([rng.choice([None, 0.0, False]) if not s and i % 5 == 0 else s * (1 + 299 * (i % 7 == 0))
+                                for s in states])
+    return Comtrade(
+        "STATION01", "REC01", "1999",
+        [AnalogChannel(i + 1, f"A{i}", "", "", "A", 1.0, 0.0, 0.0, 0.0, 0.0) for i in range(n_a)],
+        [DigitalChannel(i + 1, f"D{i}", "", "", 0) for i in range(n_d)],
+        50.0, [(RATE, n)], None, None, data_format, numbers=list(range(1, n + 1)),
+        timestamps=[None if k % 11 == 5 else k * 1000 for k in range(n)], raw_analog=raw_analog, raw_digital=raw_digital)
+
+
+@pytest.mark.parametrize("holes", [False, True])
+@pytest.mark.parametrize("arrays", [False, True])
+@pytest.mark.parametrize("data_format", BINARY_FORMATS)
+def test_binary_samples_keep_their_bytes(data_format: str, arrays: bool, holes: bool) -> None:
+    """Written channel by channel, the .dat is the one written sample by sample."""
+    for n_a, n_d, n in [(7, n_d, 40) for n_d in (0, 1, 7, 8, 9, 16, 17, 897)] + [(0, 9, 40), (0, 0, 40), (7, 9, 1), (7, 9, 0)]:
+        record = _channels(data_format, n_a, n_d, n, arrays, holes)
+        assert _dat_binary(record) == _dat_by_sample(record), (n_a, n_d, n)
+
+
+@pytest.mark.parametrize("data_format", BINARY_FORMATS)
+def test_binary_timestamps_keep_their_bytes(data_format: str) -> None:
+    record = _channels(data_format, 2, 3, 12)
+    for timestamps in ([], [0, 1000], [0xFFFFFFFE, 0xFFFFFFFF, 2**32, -1, None], list(range(12)) + [2**40]):
+        record.timestamps = timestamps
+        assert _dat_binary(record) == _dat_by_sample(record), timestamps
+    record.rates = []  # the timestamp past the last sample stays out of the file: any value goes
+    assert _dat_binary(record) == _dat_by_sample(record)
+
+
+@pytest.mark.parametrize("data_format, value", [
+    ("BINARY", 0x8000), ("BINARY", -0x8000), ("BINARY", -0x8001), ("BINARY", 32767.5), ("BINARY", -32767.6),
+    ("BINARY32", 0x80000000), ("BINARY32", -0x80000000), ("BINARY32", -0x80000001), ("BINARY32", 1e300),
+    ("FLOAT32", 1e39), ("FLOAT32", -1e39),
+])
+@pytest.mark.parametrize("arrays", [False, True])
+def test_a_value_out_of_bounds_is_named(tmp_path, data_format: str, value: float, arrays: bool) -> None:
+    """The lowest code of BINARY and BINARY32 is the missing sample's: a value there would read back as none."""
+    for channel in (0, 1):  # with and without missing samples
+        record = _channels(data_format, 4, 9, 40, arrays)
+        record.numbers = list(range(101, 141))
+        record.raw_analog[channel][30] = value
+        record.raw_analog[3][35] = value  # a second one, later: the first is named
+        with pytest.raises(ComtradeError) as reference:
+            _dat_by_sample(record)
+        with pytest.raises(ComtradeError) as refusal:
+            save_comtrade(record, tmp_path / "rec.cfg")
+        assert str(refusal.value) == str(reference.value) and "sample 131" in str(refusal.value)
+        if data_format != "FLOAT32":
+            assert f"{record.raw_analog[channel][30]} does not fit {data_format}" in str(refusal.value)
+        assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("value", [math.inf, -math.inf])
+@pytest.mark.parametrize("data_format", ["BINARY", "BINARY32"])
+def test_an_infinite_value_is_a_comtrade_error(tmp_path, data_format: str, value: float) -> None:
+    """The OverflowError of round() came out as it was."""
+    record = _channels(data_format, 2, 1, 12)
+    record.raw_analog[1][4] = value
+    with pytest.raises(ComtradeError, match=f"^sample 5: {value} does not fit {data_format}$"):
+        save_comtrade(record, tmp_path / "rec.cfg")
+
+
+@pytest.mark.parametrize("change", [
+    {"timestamps": [0, 2**32 - 1], "rates": []}, {"timestamps": [0, -1], "rates": []}, {"timestamps": [0, 1.5]},
+    {"numbers": [1, 2**32, 3]}, {"numbers": [1, -2, 3]},
+])
+def test_a_number_or_timestamp_that_does_not_fit_is_named(tmp_path, change: dict) -> None:
+    record = _channels("BINARY32", 2, 1, 3)
+    for name, value in change.items():
+        setattr(record, name, value)
+    record.raw_analog[1][2] = 1e12  # in a later sample
+    with pytest.raises(ComtradeError) as reference:
+        _dat_by_sample(record)
+    with pytest.raises(ComtradeError, match="timemult" if "rates" in change else "does not fit BINARY32") as refusal:
+        save_comtrade(record, tmp_path / "rec.cfg")
+    assert str(refusal.value) == str(reference.value) and f"sample {record.numbers[1]}" in str(refusal.value)
 
 
 _NODE = shutil.which("node")

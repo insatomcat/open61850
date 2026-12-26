@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `save_comtrade` writes the binary formats four to five times faster,
+  the same bytes: the `.dat` is filled channel by channel. 5 s of 155
+  analog and 897 digital channels at 4800 samples/s take 0.6 s on a Xeon
+  Gold server, 2.7 s before.
+- An infinite value in BINARY or BINARY32 is a `ComtradeError` that names
+  its sample; the `OverflowError` of `round` came out.
+
 ## 0.9.34 (2026-12-25)
 
 - `save_comtrade` leaves nothing of a record it cannot write: on a full
