@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.35 (2026-12-26)
 
 - `save_comtrade` writes the binary formats four to five times faster,
   the same bytes: the `.dat` is filled channel by channel. 5 s of 155
